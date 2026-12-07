@@ -60,7 +60,7 @@ class AddProfileMenu extends ConsumerWidget {
         for (final profile in ref.read(profilesProvider))
           if (profile.url.isNotEmpty) profile.url,
       },
-      withAgeSecretKey: true,
+      withAgeSecretKey: false,
     );
     switch (res) {
       case null:

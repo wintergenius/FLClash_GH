@@ -2,15 +2,8 @@ part of '../state.dart';
 
 @riverpod
 GroupsState currentGroupsState(Ref ref) {
-  final mode = ref.watch(
-    patchClashConfigProvider.select((state) => state.mode),
-  );
   final groups = ref.watch(groupsProvider);
-  final shown = switch (mode) {
-    Mode.direct => const <Group>[],
-    Mode.global => groups,
-    Mode.rule => groups.where((item) => item.hidden == false),
-  };
+  final shown = groups.where((item) => item.hidden == false);
   return GroupsState(value: shown.map(_withoutSelection).toList());
 }
 
@@ -30,22 +23,19 @@ bool _hasSelection(Proxy proxy) => proxy.now?.isNotEmpty ?? false;
 ProxyState proxyState(Ref ref) {
   final suspend = ref.watch(suspendProvider);
   final isStart = ref.watch(runTimeProvider.select((state) => state != null));
-  final systemProxySelector = ref.watch(
-    networkSettingProvider.select(
-      (state) => SystemProxySelectorState(
-        systemProxy: state.systemProxy,
-        bypassDomain: state.bypassDomain,
-      ),
-    ),
+  final bypassDomain = ref.watch(
+    networkSettingProvider.select((state) => state.bypassDomain),
   );
   final mixedPort = ref.watch(
     patchClashConfigProvider.select((state) => state.mixedPort),
   );
+  final moduleBypass = ref.watch(mitmModuleNetworkProvider).value?.bypassDomain;
   return ProxyState(
     isStart: suspend ? false : isStart,
-    systemProxy: systemProxySelector.systemProxy,
-    bassDomain: systemProxySelector.bypassDomain,
+    systemProxy: false,
+    bassDomain: moduleBypass?.applyTo(bypassDomain) ?? bypassDomain,
     port: mixedPort,
+    pacScript: null,
   );
 }
 

@@ -1,6 +1,7 @@
 package com.follow.clash.service.modules
 
 import android.app.Service
+import com.follow.clash.service.VpnService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,10 +22,13 @@ internal class ServiceModules(private val service: Service) {
         if (scope != null) return
 
         val nextScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val nextModules = listOf(
-            NotificationModule(service, nextScope),
-            MemoryPressureModule(service, nextScope),
-        )
+        val nextModules = buildList {
+            add(NotificationModule(service, nextScope))
+            add(MemoryPressureModule(service, nextScope))
+            if (service is VpnService) {
+                add(PackageWatchModule(service, nextScope))
+            }
+        }
         val startedModules = mutableListOf<ServiceModule>()
 
         try {

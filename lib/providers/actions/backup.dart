@@ -134,18 +134,24 @@ class BackupAction extends _$BackupAction {
         : ref.read(vpnSettingProvider).accessControlProps;
     writeConfig(
       ref,
-      config.copyWith(
-        davProps: config.davProps ?? ref.read(davSettingProvider),
-        vpnProps: config.vpnProps.copyWith(
-          accessControlProps: accessControlProps,
+      normalizeGhostHopConfig(
+        config.copyWith(
+          davProps: config.davProps ?? ref.read(davSettingProvider),
+          vpnProps: config.vpnProps.copyWith(
+            accessControlProps: accessControlProps,
+          ),
         ),
       ),
     );
+    if (unusableMixedPort(configMap?['patchClashConfig']) case final value?) {
+      dialogs.showMixedPortReset(value, config.patchClashConfig.mixedPort);
+    }
     await _restoreMitmModules();
   }
 
   Future<void> _restoreMitmModules() async {
     final action = ref.read(mitmModulesActionProvider.notifier);
+    await action.recheckConsent();
     await action.clean();
     if (ref.mounted) {
       unawaited(action.autoUpdate());

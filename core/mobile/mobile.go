@@ -99,6 +99,10 @@ func ResetNetwork() {
 	core.ResetNetwork()
 }
 
+func NetworkLost() {
+	core.NetworkLost()
+}
+
 func GetTraffic(onlyStatisticsProxy bool) string {
 	return core.GetTraffic(onlyStatisticsProxy)
 }

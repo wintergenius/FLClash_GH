@@ -124,29 +124,36 @@ TextButton _button(WidgetTester tester, String label) {
 
 void main() {
   group('HotKeyView', () {
-    testWidgets('lists every action, bound or not', (tester) async {
-      final container = _containerFor(
-        tester,
-        hotKeyActions: [
-          HotKeyAction(
-            action: HotAction.view,
-            key: _keyA,
-            modifiers: const {KeyboardModifier.control},
-          ),
-        ],
-      );
-      await _pumpView(tester, container);
+    testWidgets(
+      'lists every active action and omits retired mode/proxy/tun actions',
+      (tester) async {
+        final container = _containerFor(
+          tester,
+          hotKeyActions: [
+            HotKeyAction(
+              action: HotAction.view,
+              key: _keyA,
+              modifiers: const {KeyboardModifier.control},
+            ),
+          ],
+        );
+        await _pumpView(tester, container);
 
-      for (final action in HotAction.values) {
-        await tester.scrollUntilVisible(find.text(action.label), 100);
-        expect(find.text(action.label), findsOne, reason: action.name);
-      }
-      expect(
-        find.text(currentAppLocalizations.hotkeyNotSet),
-        findsAtLeastNWidgets(1),
-      );
-      expect(tester.takeException(), null);
-    });
+        for (final action in HotAction.values) {
+          if (retiredHotActions.contains(action)) {
+            expect(find.text(action.label), findsNothing, reason: action.name);
+          } else {
+            await tester.scrollUntilVisible(find.text(action.label), 100);
+            expect(find.text(action.label), findsOne, reason: action.name);
+          }
+        }
+        expect(
+          find.text(currentAppLocalizations.hotkeyNotSet),
+          findsAtLeastNWidgets(1),
+        );
+        expect(tester.takeException(), null);
+      },
+    );
 
     testWidgets('shows a binding as key caps and clears it in place', (
       tester,

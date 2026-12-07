@@ -5,6 +5,7 @@ class CoreAction extends _$CoreAction {
   CoreController get _core => ref.read(coreHandlerProvider);
 
   int _requestedRestartRevision = 0;
+  int _requestedRelaunchRevision = 0;
   Future<bool>? _restartOperation;
 
   @override
@@ -28,9 +29,21 @@ class CoreAction extends _$CoreAction {
       final result = await startLifecycle();
       await _applyLifecycleResult(result);
     } catch (error) {
-      ref.read(coreStatusProvider.notifier).value = CoreStatus.disconnected;
-      dialogs.showBanner(error.toString(), level: BannerLevel.error);
+      _markStopped(error);
+      dialogs.showBanner(
+        ref.read(coreStopReasonProvider) ?? '',
+        level: BannerLevel.error,
+      );
     }
+  }
+
+  void _markStopped(Object error) {
+    ref.read(coreProcessOwnerProvider.notifier).value = null;
+    ref.read(coreStatusProvider.notifier).value = CoreStatus.disconnected;
+    final reason = userFacingErrorMessage(error, currentAppLocalizations);
+    ref.read(coreStopReasonProvider.notifier).value = reason.isEmpty
+        ? null
+        : reason;
   }
 
   @protected
@@ -53,6 +66,13 @@ class CoreAction extends _$CoreAction {
     if (result.outcome == CoreLifecycleOutcome.superseded) {
       return false;
     }
+    final owner = result.session?.owner;
+    ref.read(coreProcessOwnerProvider.notifier).value = owner;
+    if (owner == CoreProcessOwner.direct) {
+      ref
+          .read(setupActionProvider.notifier)
+          ._forgetUnelevatedDirectAuthorization();
+    }
     if (statusFirst) {
       ref.read(coreStatusProvider.notifier).value = CoreStatus.connected;
       await initCore();
@@ -60,7 +80,7 @@ class CoreAction extends _$CoreAction {
       await initCore();
       ref.read(coreStatusProvider.notifier).value = CoreStatus.connected;
     }
-    if (mitmFeature && ref.read(patchClashConfigProvider).mitm.enable) {
+    if (rsFeature && ref.read(patchClashConfigProvider).mitm.enable) {
       unawaited(ref.read(mitmTrustStateProvider.notifier).refresh());
     }
     return true;
@@ -96,8 +116,11 @@ class CoreAction extends _$CoreAction {
     await _core.crash();
   }
 
-  Future<bool> restartCore() {
+  Future<bool> restartCore({bool forceRelaunch = false}) {
     _requestedRestartRevision++;
+    if (forceRelaunch) {
+      _requestedRelaunchRevision = _requestedRestartRevision;
+    }
     final activeOperation = _restartOperation;
     if (activeOperation != null) {
       return activeOperation;
@@ -109,31 +132,119 @@ class CoreAction extends _$CoreAction {
   }
 
   Future<bool> _runRestartWorker() async {
+    final setup = ref.read(setupActionProvider.notifier);
+    var authorizedNow = false;
     try {
-      ref.read(coreStatusProvider.notifier).value = CoreStatus.connecting;
-      final result = await restartLifecycle();
-      if (!await _applyLifecycleResult(result, statusFirst: true)) {
-        return false;
-      }
-
       var appliedRevision = 0;
+      var launchedRelaunchRevision = 0;
+      var launchCount = 0;
+      var crashRelaunches = 0;
+      var promotionRelaunches = 0;
+      const maxLaunches = 3;
+      const maxCrashRelaunches = 1;
+      const maxPromotionRelaunches = 1;
       var applied = true;
-      while (appliedRevision < _requestedRestartRevision) {
+
+      while (true) {
+        final relaunchRequested =
+            _requestedRelaunchRevision > launchedRelaunchRevision;
+        final canPromotionRelaunch =
+            relaunchRequested &&
+            promotionRelaunches < maxPromotionRelaunches &&
+            launchCount < maxLaunches;
+        final crashedDuringRestart =
+            launchCount > 0 &&
+            (ref.read(coreStatusProvider) != CoreStatus.connected ||
+                (setup.requiresHelperForTun &&
+                    ref.read(coreProcessOwnerProvider) == null));
+        final canCrashRelaunch =
+            crashedDuringRestart &&
+            crashRelaunches < maxCrashRelaunches &&
+            launchCount < maxLaunches;
+        final needsLaunch =
+            launchCount == 0 || canPromotionRelaunch || canCrashRelaunch;
+
+        if (needsLaunch) {
+          if (launchCount > 0) {
+            if (canPromotionRelaunch) {
+              promotionRelaunches++;
+            } else {
+              crashRelaunches++;
+            }
+          }
+          launchCount++;
+          ref.read(coreStatusProvider.notifier).value = CoreStatus.connecting;
+          authorizedNow = await setup._authorizeTunBeforeRestart();
+          launchedRelaunchRevision = _requestedRelaunchRevision;
+          final result = await restartLifecycle();
+          if (!await _applyLifecycleResult(result, statusFirst: true)) {
+            return false;
+          }
+        }
+
+        // Honor any forceRelaunch queued during restartLifecycle/initCore on
+        // ALL platforms (including macOS/non-systemd Linux where
+        // requiresHelperForTun == false and isRunningUnderHelper == true).
+        if (_requestedRelaunchRevision > launchedRelaunchRevision &&
+            promotionRelaunches < maxPromotionRelaunches &&
+            launchCount < maxLaunches) {
+          continue;
+        }
+
+        // Mid-initCore crash: CoreStatus left connected or Helper owner was
+        // cleared by onCoreLost. Retry within crashRelaunches budget; if
+        // exhausted, return false WITHOUT calling _abortResumeIfUnelevatedDirect
+        // so _resumeOnRestart is preserved and no spurious tunAuthorizationFailed
+        // banner or dead-Core applyProfile is triggered.
+        final crashedAfterApply =
+            ref.read(coreStatusProvider) != CoreStatus.connected ||
+            (setup.requiresHelperForTun &&
+                ref.read(coreProcessOwnerProvider) == null);
+        if (crashedAfterApply) {
+          if (crashRelaunches < maxCrashRelaunches &&
+              launchCount < maxLaunches) {
+            continue;
+          }
+          return false;
+        }
+
+        if (!setup.isRunningUnderHelper &&
+            await setup._abortResumeIfUnelevatedDirect()) {
+          return false;
+        }
+
         final revision = _requestedRestartRevision;
-        if (ref.read(isStartProvider)) {
-          applied = await ref
-              .read(setupActionProvider.notifier)
-              .setRunning(true, initialize: true);
+        if (setup.wantsRunning) {
+          if (!setup.isRunningUnderHelper &&
+              await setup._abortResumeIfUnelevatedDirect()) {
+            return false;
+          }
+          applied = await setup.setRunning(
+            true,
+            initialize: true,
+            allowCoreRestart: false,
+          );
         } else {
-          applied = await ref
-              .read(setupActionProvider.notifier)
-              .applyProfile(force: true);
+          applied = await setup.applyProfile(force: true);
         }
         appliedRevision = revision;
+
+        final hasPendingPromotion =
+            _requestedRelaunchRevision > launchedRelaunchRevision &&
+            promotionRelaunches < maxPromotionRelaunches &&
+            launchCount < maxLaunches;
+        if (appliedRevision < _requestedRestartRevision ||
+            hasPendingPromotion) {
+          continue;
+        }
+        break;
       }
       return applied;
-    } catch (_) {
-      ref.read(coreStatusProvider.notifier).value = CoreStatus.disconnected;
+    } catch (error) {
+      if (authorizedNow) {
+        setup._forgetTunAuthorization();
+      }
+      _markStopped(error);
       rethrow;
     } finally {
       _restartOperation = null;

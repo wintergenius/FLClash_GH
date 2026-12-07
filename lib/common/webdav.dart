@@ -3,6 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:fl_clash/common/request.dart';
 import 'package:fl_clash/common/string.dart';
 
 final class DAVException implements Exception {
@@ -38,7 +39,7 @@ class DAVTransport {
     required this.password,
     Dio? dio,
   }) : _base = Uri.parse(uri.trim()),
-       _dio = dio ?? Dio() {
+       _dio = dio ?? request.createProxyAwareDio() {
     _dio.options
       ..connectTimeout = const Duration(seconds: 8)
       ..sendTimeout = const Duration(seconds: 60)

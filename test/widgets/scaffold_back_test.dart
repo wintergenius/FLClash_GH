@@ -386,7 +386,7 @@ void main() {
           const DashboardState(
             dashboardWidgets: [
               DashboardWidget.networkSpeed,
-              DashboardWidget.outboundMode,
+              DashboardWidget.profiles,
             ],
           ),
         ),
@@ -419,8 +419,7 @@ void main() {
 
     expect(find.byType(DashboardEditor), findsNothing);
     expect(container.read(appSettingProvider).dashboardWidgets, [
-      DashboardWidget.outboundMode,
-      DashboardWidget.networkTakeover,
+      DashboardWidget.profiles,
     ]);
   });
 }

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/common.dart';
+import 'package:fl_clash/models/config.dart';
 import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/app.dart';
 import 'package:fl_clash/providers/config.dart';
@@ -44,7 +45,7 @@ extension HotKeyActionExt on HotKeyAction {
 }
 
 typedef HotKeyRegistrar =
-    Future<List<HotKeyFailure>> Function({required List<HotKeySpec> specs});
+    List<HotKeyFailure> Function({required List<HotKeySpec> specs});
 
 class HotKeyManager extends ConsumerStatefulWidget {
   final HotKeyRegistrar? registerHotKeys;
@@ -121,24 +122,18 @@ class _HotKeyManagerState extends ConsumerState<HotKeyManager> {
   Future<void> _handleHotKeyAction(HotAction action) async {
     final commonAction = ref.read(commonActionProvider.notifier);
     final systemAction = ref.read(systemActionProvider.notifier);
-    final setupAction = ref.read(setupActionProvider.notifier);
     switch (action) {
       case HotAction.mode:
-        commonAction.updateMode();
+      case HotAction.proxy:
+      case HotAction.tun:
+      case HotAction.ruleMode:
+      case HotAction.globalMode:
+      case HotAction.directMode:
+        return;
       case HotAction.start:
         commonAction.toggleRunning();
       case HotAction.view:
         unawaited(systemAction.updateVisible());
-      case HotAction.proxy:
-        systemAction.updateSystemProxy();
-      case HotAction.tun:
-        systemAction.updateTun();
-      case HotAction.ruleMode:
-        setupAction.changeMode(Mode.rule);
-      case HotAction.globalMode:
-        setupAction.changeMode(Mode.global);
-      case HotAction.directMode:
-        setupAction.changeMode(Mode.direct);
       case HotAction.delayTest:
         unawaited(
           ref
@@ -168,17 +163,18 @@ class _HotKeyManagerState extends ConsumerState<HotKeyManager> {
     final specs = [
       if (!isRecording)
         for (final hotKeyAction in ref.read(hotKeyActionsProvider))
-          ?hotKeyAction.toHotKeySpec(),
+          if (!retiredHotActions.contains(hotKeyAction.action))
+            ?hotKeyAction.toHotKeySpec(),
     ];
-    final failed = await _register(specs);
+    final failed = _register(specs);
     if (!isRecording && mounted) {
       ref.read(hotKeyFailuresProvider.notifier).value = failed;
     }
   }
 
-  Future<Map<HotAction, String>> _register(List<HotKeySpec> specs) async {
+  Map<HotAction, String> _register(List<HotKeySpec> specs) {
     try {
-      final failures = await _registerHotKeys(specs: specs);
+      final failures = _registerHotKeys(specs: specs);
       final failed = {
         for (final failure in failures)
           if (failure.id >= 0 && failure.id < HotAction.values.length)

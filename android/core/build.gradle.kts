@@ -148,6 +148,7 @@ abstract class GomobileBind : DefaultTask() {
             commandLine(
                 tools.resolve("gomobile$executableSuffix").path,
                 "bind",
+                "-trimpath",
                 "-target=${targets.get().joinToString(",")}",
                 "-androidapi=${androidApi.get()}",
                 "-javapkg=com.follow.clash.core",
@@ -241,7 +242,16 @@ val bindCore =
         )
         targets.set(gomobileTargets)
         androidApi.set(libs.versions.minSdk.get().toInt())
-        tags.set(buildConfig.map { it["tags"].orEmpty() })
+        tags.set(
+            buildConfig.map { config ->
+                val baseTags =
+                    config["tags"].orEmpty()
+                        .split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                (baseTags + "with_low_memory").distinct().joinToString(",")
+            },
+        )
         ldflags.set(
             buildConfig.map { config ->
                 val flags = config["go_ldflags"].orEmpty().split(" ").filter { it.isNotEmpty() }

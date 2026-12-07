@@ -78,9 +78,8 @@ abstract class Profile with _$Profile {
     @Default(true) bool autoUpdate,
     @Default({}) Map<String, String> selectedMap,
     @Default({}) Set<String> unfoldSet,
-    @Default(ExtendType.standard) ExtendType extendType,
     int? scriptId,
-    String? matchTarget,
+    @Default({}) Map<String, String> exitTargets,
     int? order,
     @Default(ProfileOverrides())
     @JsonKey(fromJson: ProfileOverrides.safeFromJson)
@@ -185,8 +184,14 @@ extension ProfileExtension on Profile {
     return _getFile();
   }
 
-  Future<Profile> update({required ValidateConfig validate}) async {
-    final response = await request.getFileResponseForUrl(url);
+  Future<Profile> update({
+    required ValidateConfig validate,
+    bool Function(Uri target)? validateRedirect,
+  }) async {
+    final response = await request.getFileResponseForUrl(
+      url,
+      validateRedirect: validateRedirect,
+    );
     final disposition = response.headers.value('content-disposition');
     final profileTitle = response.headers.value('profile-title');
     final updateInterval = parseProfileUpdateInterval(

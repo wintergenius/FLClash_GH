@@ -19,6 +19,24 @@ class ProfilesAction extends _$ProfilesAction {
     }
   }
 
+  /// An empty [proxyName] forgets the group's pick.
+  void setSelection(int profileId, String groupName, String proxyName) {
+    final profile = ref.read(profilesProvider).getProfile(profileId);
+    if (profile == null ||
+        (profile.selectedMap[groupName] ?? '') == proxyName) {
+      return;
+    }
+    final selectedMap = Map<String, String>.from(profile.selectedMap);
+    if (proxyName.isEmpty) {
+      selectedMap.remove(groupName);
+    } else {
+      selectedMap[groupName] = proxyName;
+    }
+    ref
+        .read(profilesProvider.notifier)
+        .put(profile.copyWith(selectedMap: selectedMap));
+  }
+
   Future<void> deleteProfile(int id) async {
     await ref.read(profilesProvider.notifier).del(id);
     await clearEffect(id);
@@ -64,7 +82,9 @@ class ProfilesAction extends _$ProfilesAction {
     final currentId = ref.read(currentProfileIdProvider);
     if (!activate && currentId != null) return;
     if (currentId == profile.id) {
-      ref.read(setupActionProvider.notifier).applyProfileDebounce(silence: true);
+      ref
+          .read(setupActionProvider.notifier)
+          .applyProfileDebounce(silence: true);
       return;
     }
     ref.read(currentProfileIdProvider.notifier).value = profile.id;
@@ -361,9 +381,11 @@ class ProfilesAction extends _$ProfilesAction {
     String link, {
     String? label,
     String ageSecretKey = '',
+    bool trustedOnly = false,
   }) async {
     final trimmedLink = link.trim();
     if (trimmedLink.isEmpty) return;
+    if (trustedOnly && !isTrustedGhostHopConfigUrl(trimmedLink)) return;
     final cleanLabel = (label != null && label.trim().isNotEmpty)
         ? label.trim()
         : null;
@@ -394,7 +416,7 @@ class ProfilesAction extends _$ProfilesAction {
                       label: cleanLabel,
                       url: trimmedLink,
                     ).copyWith(ageSecretKey: ageSecretKey),
-              _download,
+              (profile) => _download(profile, trustedOnly: trustedOnly),
             ),
       title: currentAppLocalizations.addProfile,
     );
@@ -430,9 +452,12 @@ class ProfilesAction extends _$ProfilesAction {
     );
   }
 
-  Future<Profile> _download(Profile profile) {
+  Future<Profile> _download(Profile profile, {bool trustedOnly = false}) {
     return profile.update(
       validate: (path, key) => _core.validateProfile(path, key),
+      validateRedirect: trustedOnly
+          ? (uri) => isTrustedGhostHopConfigUrl(uri.toString())
+          : null,
     );
   }
 

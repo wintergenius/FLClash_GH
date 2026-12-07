@@ -1,13 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/core/controller.dart';
+import 'package:fl_clash/core/desktop/model.dart';
 import 'package:fl_clash/core/interface.dart';
 import 'package:fl_clash/core/method.dart';
 import 'package:fl_clash/core/spill.dart';
 import 'package:fl_clash/enum/enum.dart';
-import 'package:fl_clash/l10n/l10n.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/app.dart';
@@ -37,6 +38,15 @@ class _ListenerHandoffFailureSetupAction extends SetupAction {
   final List<bool> coreRunningCalls = [];
 
   @override
+  bool get requiresHelperForTun => false;
+
+  @override
+  Future<bool> probeCoreAuthorization() async => true;
+
+  @override
+  Future<AuthorizeCode> authorizeCore() async => AuthorizeCode.none;
+
+  @override
   Future<void> setCoreRunning(bool running) async {
     coreRunningCalls.add(running);
     if (running) {
@@ -49,6 +59,15 @@ class _MessageFailureSetupAction extends SetupAction {
   final List<bool> coreRunningCalls = [];
 
   @override
+  bool get requiresHelperForTun => false;
+
+  @override
+  Future<bool> probeCoreAuthorization() async => true;
+
+  @override
+  Future<AuthorizeCode> authorizeCore() async => AuthorizeCode.none;
+
+  @override
   Future<void> setCoreRunning(bool running) async {
     coreRunningCalls.add(running);
   }
@@ -57,6 +76,15 @@ class _MessageFailureSetupAction extends SetupAction {
 class _UnflooredDebounceSetupAction extends SetupAction {
   @override
   Duration get minApplyDebounce => Duration.zero;
+
+  @override
+  bool get requiresHelperForTun => false;
+
+  @override
+  Future<bool> probeCoreAuthorization() async => true;
+
+  @override
+  Future<AuthorizeCode> authorizeCore() async => AuthorizeCode.none;
 }
 
 class _CappedDebounceSetupAction extends _UnflooredDebounceSetupAction {
@@ -66,10 +94,12 @@ class _CappedDebounceSetupAction extends _UnflooredDebounceSetupAction {
 
 class TestCommonAction extends CommonAction {
   int trafficUpdates = 0;
+  Completer<void>? trafficGate;
 
   @override
   Future<void> updateTraffic() async {
     trafficUpdates++;
+    await trafficGate?.future;
   }
 }
 
@@ -79,15 +109,37 @@ class TestSetupAction extends SetupAction {
   int trafficResets = 0;
   int applyProfileCalls = 0;
   final List<bool> appliedForce = [];
+  Completer<void>? profileGate;
   bool blockCoreCalls = false;
   Error? coreRunningError;
+  Exception? coreRunningException;
+  Error? applyError;
   final Set<bool> unansweredCoreCalls = {};
   int authorizeCalls = 0;
   AuthorizeCode authorizeResult = AuthorizeCode.none;
+  Error? authorizeError;
+  int probeCalls = 0;
+  bool probeAuthorized = false;
+  bool isDesktop = true;
+  bool helperRequired = false;
   DateTime? serviceStart;
+  Completer<DateTime?>? serviceRead;
 
   @override
-  Future<DateTime?> serviceStartTime() async => serviceStart;
+  bool get isDesktopPlatform => isDesktop;
+
+  @override
+  bool get requiresHelperForTun => helperRequired;
+
+  @override
+  Future<bool> probeCoreAuthorization() async {
+    probeCalls++;
+    return probeAuthorized;
+  }
+
+  @override
+  Future<DateTime?> serviceStartTime() =>
+      serviceRead?.future ?? Future.value(serviceStart);
 
   @override
   Duration get minApplyDebounce => const Duration(milliseconds: 100);
@@ -95,6 +147,9 @@ class TestSetupAction extends SetupAction {
   @override
   Future<AuthorizeCode> authorizeCore() async {
     authorizeCalls++;
+    if (authorizeError case final error?) {
+      throw error;
+    }
     return authorizeResult;
   }
 
@@ -109,6 +164,10 @@ class TestSetupAction extends SetupAction {
     final error = coreRunningError;
     if (error != null) {
       throw error;
+    }
+    final exception = coreRunningException;
+    if (exception != null) {
+      throw exception;
     }
     if (unansweredCoreCalls.contains(running)) {
       throw const CoreMethodException(code: 'no_response', message: '');
@@ -126,6 +185,12 @@ class TestSetupAction extends SetupAction {
   }) async {
     applyProfileCalls++;
     appliedForce.add(force);
+    if (profileGate case final gate?) {
+      await gate.future;
+    }
+    if (applyError case final error?) {
+      throw error;
+    }
     await preloadInvoke?.call();
     return true;
   }
@@ -146,7 +211,7 @@ void main() {
         tun: Tun(),
         mixedPort: 7890,
         allowLan: false,
-        findProcessMode: FindProcessMode.off,
+        findProcessMode: FindProcessMode.strict,
         mode: Mode.rule,
         logLevel: LogLevel.info,
         ipv6: false,
@@ -171,13 +236,13 @@ void main() {
       ],
     );
     globalState.container = container;
-    globalState.needInitStatus = true;
     container.read(setupActionProvider.notifier);
   });
 
   tearDown(() async {
     action.blockCoreCalls = false;
     action.coreRunningError = null;
+    action.coreRunningException = null;
     action.unansweredCoreCalls.clear();
     for (final gate in action.pendingCoreCalls) {
       if (!gate.isCompleted) {
@@ -186,7 +251,6 @@ void main() {
     }
     await container.read(setupActionProvider.notifier).setRunning(false);
     container.dispose();
-    globalState.needInitStatus = true;
   });
 
   void markInitialized() {
@@ -208,7 +272,6 @@ void main() {
 
       expect(action.coreRunningCalls, [true]);
       expect(action.applyProfileCalls, 1);
-      expect(globalState.needInitStatus, isFalse);
     });
 
     test('safe mode runs the profile but never touches the listener', () async {
@@ -318,6 +381,27 @@ void main() {
       expect(action.trafficResets, 1);
     });
 
+    test('a stop whose answer the transport drops stays stopped, and the '
+        'lost session after it brings nothing back', () async {
+      markInitialized();
+      final setup = container.read(setupActionProvider.notifier);
+      await setup.setRunning(true);
+      action.coreRunningException = const CoreMethodException(
+        code: 'transport_disconnected',
+        message: 'Core transport disconnected',
+      );
+
+      await expectLater(
+        setup.setRunning(false),
+        throwsA(isA<CoreMethodException>()),
+      );
+      setup.onCoreLost();
+
+      expect(container.read(isStartProvider), isFalse);
+      expect(container.read(runTimeProvider), isNull);
+      expect(setup.wantsRunning, isFalse);
+    });
+
     test(
       'an initial start the core leaves unanswered is stopped again',
       () async {
@@ -333,6 +417,28 @@ void main() {
         expect(container.read(runningVpnOptionsProvider), isNull);
       },
     );
+
+    test('an initial start that fails says why as it turns back', () async {
+      loadAppLocalizations(const Locale('en'));
+      final banners = <String>[];
+      final print = debugPrint;
+      debugPrint = (message, {wrapWidth}) {
+        const prefix = '[APP] banner: ';
+        if (message != null && message.startsWith(prefix)) {
+          banners.add(message.substring(prefix.length));
+        }
+      };
+      addTearDown(() => debugPrint = print);
+      action.applyError = StateError('authorization helper failed');
+
+      final applied = await container
+          .read(setupActionProvider.notifier)
+          .setRunning(true, initialize: true);
+
+      expect(applied, isFalse);
+      expect(container.read(isStartProvider), isFalse);
+      expect(banners, ['Bad state: authorization helper failed']);
+    });
   });
 
   group('stop cleanup', () {
@@ -407,6 +513,43 @@ void main() {
       expect(trafficUpdates(), 5);
 
       await setup.setRunning(false);
+    });
+
+    testWidgets('the clock moves once its tick has read the traffic', (
+      tester,
+    ) async {
+      final setup = buildScoped();
+      await setup.setRunning(true);
+      final common =
+          scoped.read(commonActionProvider.notifier) as TestCommonAction;
+      final gate = common.trafficGate = Completer<void>();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 700)),
+      );
+
+      await tester.pump(const Duration(seconds: 1));
+      expect(trafficUpdates(), 2);
+      expect(scoped.read(runTimeProvider), 0);
+
+      gate.complete();
+      await tester.pump();
+      expect(scoped.read(runTimeProvider), 1000);
+
+      await setup.setRunning(false);
+    });
+
+    testWidgets('a lost Core session stops the clock for good', (tester) async {
+      final setup = buildScoped();
+      await setup.setRunning(true);
+      await tester.pump(const Duration(seconds: 2));
+
+      setup.onCoreLost();
+      final updates = trafficUpdates();
+      await tester.pump(const Duration(seconds: 3));
+
+      expect(scoped.read(runTimeProvider), isNull);
+      expect(trafficUpdates(), updates);
+      expect(scoped.read(isStartProvider), isFalse);
     });
 
     testWidgets('a start while hidden waits for the app to be shown', (
@@ -657,15 +800,126 @@ void main() {
     });
   });
 
+  group('a lost Core session', () {
+    test('ends the run here without a stop and keeps it to resume', () async {
+      markInitialized();
+      final setup = container.read(setupActionProvider.notifier);
+      await setup.setRunning(true);
+
+      setup.onCoreLost();
+
+      expect(action.coreRunningCalls, [true]);
+      expect(container.read(isStartProvider), isFalse);
+      expect(container.read(runTimeProvider), isNull);
+      expect(container.read(runningVpnOptionsProvider), isNull);
+      expect(setup.wantsRunning, isTrue);
+    });
+
+    test('a start it cut off cannot bring the run back', () async {
+      markInitialized();
+      final setup = container.read(setupActionProvider.notifier);
+      action.blockCoreCalls = true;
+      action.unansweredCoreCalls.add(true);
+
+      final starting = setup.setRunning(true);
+      while (action.pendingCoreCalls.isEmpty) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      setup.onCoreLost();
+      action.pendingCoreCalls.single.complete();
+
+      expect(await starting, isTrue);
+      expect(container.read(isStartProvider), isFalse);
+      expect(container.read(runningVpnOptionsProvider), isNull);
+      expect(setup.wantsRunning, isTrue);
+    });
+
+    test('a later stop is the run a restart keeps', () async {
+      markInitialized();
+      final setup = container.read(setupActionProvider.notifier);
+      await setup.setRunning(true);
+      setup.onCoreLost();
+
+      await setup.setRunning(false);
+
+      expect(setup.wantsRunning, isFalse);
+    });
+
+    test('leaves nothing to resume when no run was on', () {
+      final setup = container.read(setupActionProvider.notifier);
+
+      setup.onCoreLost();
+
+      expect(setup.wantsRunning, isFalse);
+    });
+  });
+
   group('initStatus', () {
     test('is a no-op once the status has already been initialized', () async {
-      globalState.needInitStatus = false;
+      final setup = container.read(setupActionProvider.notifier);
+      await setup.setRunning(true, initialize: true);
+      await setup.initStatus();
 
-      await container.read(setupActionProvider.notifier).initStatus();
-
-      expect(action.coreRunningCalls, isEmpty);
-      expect(action.applyProfileCalls, 0);
+      expect(action.coreRunningCalls, [true]);
+      expect(action.applyProfileCalls, 1);
     });
+
+    test(
+      'initialization waits for a start requested before bootstrap finished',
+      () async {
+        container.read(authorizedTunEnableProvider.notifier).value =
+            TunAuthorizationState.authorized;
+        final setup = container.read(setupActionProvider.notifier);
+        final gate = action.profileGate = Completer<void>();
+        final starting = setup.setRunning(true, initialize: true);
+        expect(action.applyProfileCalls, 1);
+
+        var ready = false;
+        final initializing = setup.initStatus().then((_) => ready = true);
+        await pumpEventQueue();
+        expect(ready, isFalse);
+        gate.complete();
+        await initializing;
+        expect(await starting, isTrue);
+        expect(action.applyProfileCalls, 1);
+      },
+    );
+
+    test(
+      'a pending service snapshot yields to a start tapped while it loads',
+      () async {
+        final snapshot = action.serviceRead = Completer<DateTime?>();
+        final gate = action.profileGate = Completer<void>();
+        final setup = container.read(setupActionProvider.notifier);
+        var ready = false;
+        final initializing = setup.initStatus().then((_) => ready = true);
+        final starting = setup.setRunning(true, initialize: true);
+        snapshot.complete(null);
+        await pumpEventQueue();
+        expect(action.applyProfileCalls, 1);
+        expect(ready, isFalse);
+        gate.complete();
+        await initializing;
+        expect(await starting, isTrue);
+        expect(container.read(isStartProvider), isTrue);
+      },
+    );
+
+    test(
+      'a stop during startup reports its error to the request that made it',
+      () async {
+        final setup = container.read(setupActionProvider.notifier);
+        await setup.setRunning(true, initialize: true);
+        action.unansweredCoreCalls.add(false);
+        await expectLater(
+          setup.setRunning(false),
+          throwsA(isA<CoreMethodException>()),
+        );
+        await setup.initStatus();
+        expect(action.coreRunningCalls, [true, false]);
+        expect(action.applyProfileCalls, 1);
+      },
+    );
 
     test('starts the core when autoRun is enabled', () async {
       container.read(appSettingProvider.notifier).value = const AppSettingProps(
@@ -675,7 +929,6 @@ void main() {
       await container.read(setupActionProvider.notifier).initStatus();
 
       expect(action.coreRunningCalls, [true]);
-      expect(globalState.needInitStatus, isFalse);
     });
 
     test('only applies the profile when autoRun is disabled', () async {
@@ -705,10 +958,21 @@ void main() {
     });
   });
 
-  group('requestAdmin', () {
+  group('requestAdmin & TUN authorization (A3)', () {
     test('never asks for authorization while tun is disabled', () async {
-      expect(await action.requestAdmin(false), isTrue);
+      expect(await action.requestAdmin(false), TunAuthorizationResult.ready);
 
+      expect(action.authorizeCalls, 0);
+      expect(
+        container.read(authorizedTunEnableProvider),
+        TunAuthorizationState.none,
+      );
+    });
+
+    test('non-desktop (Android) never asks for authorization', () async {
+      action.isDesktop = false;
+
+      expect(await action.requestAdmin(true), TunAuthorizationResult.ready);
       expect(action.authorizeCalls, 0);
       expect(
         container.read(authorizedTunEnableProvider),
@@ -728,7 +992,10 @@ void main() {
       addTearDown(scoped.dispose);
       scoped.read(setupActionProvider.notifier);
 
-      expect(await scopedAction.requestAdmin(true), isTrue);
+      expect(
+        await scopedAction.requestAdmin(true),
+        TunAuthorizationResult.ready,
+      );
       expect(scopedAction.authorizeCalls, 0);
       expect(
         scoped.read(authorizedTunEnableProvider),
@@ -736,20 +1003,23 @@ void main() {
       );
     });
 
-    test('does not ask again once the state left none', () async {
+    test('does not ask again once authorized', () async {
       container.read(authorizedTunEnableProvider.notifier).value =
           TunAuthorizationState.authorized;
 
-      expect(await action.requestAdmin(true), isTrue);
+      expect(await action.requestAdmin(true), TunAuthorizationResult.ready);
       expect(action.authorizeCalls, 0);
     });
 
     test(
-      'a successful authorization hands off instead of continuing',
+      'a successful authorization requests a Core restart instead of continuing inline',
       () async {
         action.authorizeResult = AuthorizeCode.success;
 
-        expect(await action.requestAdmin(true), isFalse);
+        expect(
+          await action.requestAdmin(true),
+          TunAuthorizationResult.needsCoreRestart,
+        );
         expect(action.authorizeCalls, 1);
         expect(
           container.read(authorizedTunEnableProvider),
@@ -761,33 +1031,334 @@ void main() {
     test('a platform without an authorization step continues inline', () async {
       action.authorizeResult = AuthorizeCode.none;
 
-      expect(await action.requestAdmin(true), isTrue);
+      expect(await action.requestAdmin(true), TunAuthorizationResult.ready);
       expect(
         container.read(authorizedTunEnableProvider),
         TunAuthorizationState.authorized,
       );
     });
 
-    test('a failed authorization turns tun off and asks again on the next '
-        'enable', () async {
-      await AppLocalizations.load(const Locale('en'));
+    test(
+      'a failed authorization preserves tun.enable and remains retryable',
+      () async {
+        loadAppLocalizations(const Locale('en'));
+        container
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith.tun(enable: true));
+        action.authorizeResult = AuthorizeCode.error;
+
+        expect(await action.requestAdmin(true), TunAuthorizationResult.failed);
+        expect(container.read(patchClashConfigProvider).tun.enable, isTrue);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.none,
+        );
+
+        action.authorizeResult = AuthorizeCode.success;
+
+        expect(
+          await action.requestAdmin(true),
+          TunAuthorizationResult.needsCoreRestart,
+        );
+        expect(action.authorizeCalls, 2);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.authorized,
+        );
+      },
+    );
+
+    test('probeTunAuthorization silently marks ready without UAC', () async {
       container
           .read(patchClashConfigProvider.notifier)
           .update((state) => state.copyWith.tun(enable: true));
-      action.authorizeResult = AuthorizeCode.error;
+      action.probeAuthorized = false;
 
-      expect(await action.requestAdmin(true), isTrue);
-      expect(container.read(patchClashConfigProvider).tun.enable, isFalse);
+      expect(await action.probeTunAuthorization(), isFalse);
+      expect(action.probeCalls, 1);
+      expect(action.authorizeCalls, 0);
       expect(
         container.read(authorizedTunEnableProvider),
         TunAuthorizationState.none,
       );
 
-      action.authorizeResult = AuthorizeCode.success;
-
-      expect(await action.requestAdmin(true), isFalse);
-      expect(action.authorizeCalls, 2);
+      action.probeAuthorized = true;
+      expect(await action.probeTunAuthorization(), isTrue);
+      expect(action.probeCalls, 2);
+      expect(action.authorizeCalls, 0);
+      expect(
+        container.read(authorizedTunEnableProvider),
+        TunAuthorizationState.authorized,
+      );
     });
+
+    test(
+      'declined Start UAC rolls back cleanly and never enters fake-green state',
+      () async {
+        loadAppLocalizations(const Locale('en'));
+        markInitialized();
+        container
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith.tun(enable: true));
+        action.authorizeResult = AuthorizeCode.error;
+
+        final started = await container
+            .read(setupActionProvider.notifier)
+            .setRunning(true);
+
+        expect(started, isFalse);
+        expect(action.authorizeCalls, 1);
+        expect(action.coreRunningCalls, isEmpty);
+        expect(container.read(isStartProvider), isFalse);
+        expect(container.read(runTimeProvider), isNull);
+        expect(container.read(patchClashConfigProvider).tun.enable, isTrue);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.none,
+        );
+
+        // Retrying Start after granting authorization succeeds.
+        action.authorizeResult = AuthorizeCode.none;
+        final retried = await container
+            .read(setupActionProvider.notifier)
+            .setRunning(true);
+        expect(retried, isTrue);
+        expect(action.authorizeCalls, 2);
+        expect(action.coreRunningCalls, [true]);
+        expect(container.read(isStartProvider), isTrue);
+      },
+    );
+
+    test(
+      'onCoreLost forgets cached TUN authorization whether running or stopped',
+      () async {
+        markInitialized();
+        container.read(authorizedTunEnableProvider.notifier).value =
+            TunAuthorizationState.authorized;
+
+        final setup = container.read(setupActionProvider.notifier);
+        setup.onCoreLost();
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.none,
+        );
+
+        action.authorizeResult = AuthorizeCode.none;
+        await setup.setRunning(true);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.authorized,
+        );
+
+        setup.onCoreLost();
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.none,
+        );
+        expect(setup.wantsRunning, isTrue);
+      },
+    );
+
+    test(
+      'cold-boot initialize with declined UAC still applies profile so UI is populated',
+      () async {
+        loadAppLocalizations(const Locale('en'));
+        container
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith.tun(enable: true));
+        action.authorizeResult = AuthorizeCode.error;
+
+        final started = await container
+            .read(setupActionProvider.notifier)
+            .setRunning(true, initialize: true);
+
+        expect(started, isFalse);
+        expect(action.authorizeCalls, 1);
+        expect(action.coreRunningCalls, isEmpty);
+        expect(action.applyProfileCalls, 1);
+        expect(action.appliedForce, [true]);
+        expect(container.read(isStartProvider), isFalse);
+        expect(container.read(runTimeProvider), isNull);
+        expect(container.read(patchClashConfigProvider).tun.enable, isTrue);
+      },
+    );
+
+    test(
+      'leaving an excluded SSID while unauthorized gates resume on TUN elevation',
+      () async {
+        loadAppLocalizations(const Locale('en'));
+        container.dispose();
+        action = TestSetupAction()..authorizeResult = AuthorizeCode.error;
+        container = ProviderContainer(
+          overrides: [
+            profilesProvider.overrideWith(TestProfiles.new),
+            setupActionProvider.overrideWith(() => action),
+            commonActionProvider.overrideWith(TestCommonAction.new),
+            excludeSSIDsProvider.overrideWithValue(const ['Office Wi-Fi']),
+          ],
+        );
+        globalState.container = container;
+        container.read(initProvider.notifier).value = true;
+        container.read(currentSSIDProvider.notifier).value = 'Office Wi-Fi';
+        container
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith.tun(enable: true));
+        final setup = container.read(setupActionProvider.notifier);
+
+        // Start while on excluded SSID parks locally without popping UAC.
+        await setup.setRunning(true);
+        expect(action.authorizeCalls, 0);
+        expect(action.coreRunningCalls, isEmpty);
+        expect(container.read(isStartProvider), isTrue);
+
+        // Leaving excluded SSID while unauthorized must NOT start listeners on
+        // an unelevated Core; declined UAC rolls back cleanly.
+        container.read(currentSSIDProvider.notifier).value = 'Home';
+        setup.syncSuspend();
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+
+        expect(action.authorizeCalls, 1);
+        expect(action.coreRunningCalls, isEmpty);
+        expect(container.read(isStartProvider), isFalse);
+        expect(container.read(runTimeProvider), isNull);
+      },
+    );
+
+    test(
+      'leaving an excluded SSID while unauthorized contains authorizeCore errors inside safeRun (R4-P2-2)',
+      () async {
+        loadAppLocalizations(const Locale('en'));
+        container.dispose();
+        action = TestSetupAction()..authorizeError = StateError('uac boom');
+        container = ProviderContainer(
+          overrides: [
+            profilesProvider.overrideWith(TestProfiles.new),
+            setupActionProvider.overrideWith(() => action),
+            commonActionProvider.overrideWith(TestCommonAction.new),
+            excludeSSIDsProvider.overrideWithValue(const ['Office Wi-Fi']),
+          ],
+        );
+        globalState.container = container;
+        container.read(initProvider.notifier).value = true;
+        container.read(currentSSIDProvider.notifier).value = 'Office Wi-Fi';
+        container
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith.tun(enable: true));
+        final setup = container.read(setupActionProvider.notifier);
+
+        await setup.setRunning(true);
+        expect(action.authorizeCalls, 0);
+        expect(container.read(isStartProvider), isTrue);
+
+        final uncaught = <Object>[];
+        await runZonedGuarded(
+          () async {
+            container.read(currentSSIDProvider.notifier).value = 'Home';
+            setup.syncSuspend();
+            await Future<void>.delayed(const Duration(milliseconds: 700));
+          },
+          (error, _) {
+            uncaught.add(error);
+          },
+        );
+
+        expect(action.authorizeCalls, 1);
+        expect(action.coreRunningCalls, isEmpty);
+        expect(container.read(isStartProvider), isFalse);
+        expect(container.read(runTimeProvider), isNull);
+        expect(uncaught, isEmpty);
+      },
+    );
+
+    test(
+      'cold-boot initialize rolls back running and still applies profile when authorizeCore throws (R5-P2-1)',
+      () async {
+        loadAppLocalizations(const Locale('en'));
+        container
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith.tun(enable: true));
+        action.authorizeError = StateError('osascript failed');
+
+        final started = await container
+            .read(setupActionProvider.notifier)
+            .setRunning(true, initialize: true);
+
+        expect(started, isFalse);
+        expect(action.authorizeCalls, 1);
+        expect(action.coreRunningCalls, isEmpty);
+        expect(action.applyProfileCalls, 1);
+        expect(action.appliedForce, [true]);
+        expect(container.read(isStartProvider), isFalse);
+        expect(container.read(runTimeProvider), isNull);
+        expect(container.read(patchClashConfigProvider).tun.enable, isTrue);
+      },
+    );
+
+    test(
+      'probeTunAuthorization refuses to authorize an unelevated Direct Core even when Helper is ready',
+      () async {
+        action.helperRequired = true;
+        action.probeAuthorized = true;
+        container
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith.tun(enable: true));
+
+        // Core owner is unknown/null before startCore or after onCoreLost.
+        expect(await action.probeTunAuthorization(), isFalse);
+        expect(action.probeCalls, 0);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.none,
+        );
+
+        // Live Core fell back to unelevated Direct, then Helper became ready.
+        container.read(coreProcessOwnerProvider.notifier).value =
+            CoreProcessOwner.direct;
+        expect(await action.probeTunAuthorization(), isFalse);
+        expect(action.probeCalls, 0);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.none,
+        );
+
+        // Once Core is launched under Helper, silent probe marks authorized.
+        container.read(coreProcessOwnerProvider.notifier).value =
+            CoreProcessOwner.helper;
+        expect(await action.probeTunAuthorization(), isTrue);
+        expect(action.probeCalls, 1);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.authorized,
+        );
+      },
+    );
+
+    test(
+      'requestAdmin on Direct Core with already-ready Helper returns needsCoreRestart instead of ready',
+      () async {
+        action.helperRequired = true;
+        action.authorizeResult = AuthorizeCode.none;
+        container.read(coreProcessOwnerProvider.notifier).value =
+            CoreProcessOwner.direct;
+
+        expect(
+          await action.requestAdmin(true),
+          TunAuthorizationResult.needsCoreRestart,
+        );
+        expect(action.authorizeCalls, 1);
+        expect(
+          container.read(authorizedTunEnableProvider),
+          TunAuthorizationState.authorized,
+        );
+
+        // Once Core runs under Helper, requestAdmin returns ready without
+        // requesting another restart or authorization call.
+        container.read(coreProcessOwnerProvider.notifier).value =
+            CoreProcessOwner.helper;
+        expect(await action.requestAdmin(true), TunAuthorizationResult.ready);
+        expect(action.authorizeCalls, 1);
+      },
+    );
   });
 
   group('updateConfig', () {
@@ -898,6 +1469,82 @@ void main() {
 
       expect(params.externalController, ExternalControllerStatus.close);
     });
+
+    test(
+      'silently probes TUN without UAC and forwards effectiveProxyCredentials',
+      () async {
+        final core = _MockCoreHandlerInterface();
+        when(() => core.updateConfig(any())).thenAnswer((_) async {});
+        final scopedAction = TestSetupAction()..probeAuthorized = false;
+        final scoped = ProviderContainer(
+          overrides: [
+            profilesProvider.overrideWith(TestProfiles.new),
+            setupActionProvider.overrideWith(() => scopedAction),
+            coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
+            effectiveProxyCredentialsProvider.overrideWithValue(const [
+              'user:pass',
+            ]),
+          ],
+        );
+        addTearDown(scoped.dispose);
+        scoped.read(setupActionProvider.notifier);
+        scoped.read(patchClashConfigProvider.notifier).value =
+            const PatchClashConfig(mode: Mode.global, tun: Tun(enable: true));
+
+        await scopedAction.updateConfig();
+
+        final params =
+            verify(() => core.updateConfig(captureAny())).captured.single
+                as UpdateParams;
+        expect(scopedAction.probeCalls, 1);
+        expect(scopedAction.authorizeCalls, 0);
+        expect(params.mode, Mode.rule);
+        expect(params.tun.enable, isFalse);
+        expect(params.authentication, ['user:pass']);
+      },
+    );
+
+    test(
+      'Android zero-port mode sends mixedPort 0 to Core while preserving stored mixedPort and opens it when allowLan is true',
+      () async {
+        final core = _MockCoreHandlerInterface();
+        when(() => core.updateConfig(any())).thenAnswer((_) async {});
+        final scopedAction = TestSetupAction()..isDesktop = false;
+        final scoped = ProviderContainer(
+          overrides: [
+            androidPlatformProvider.overrideWithValue(true),
+            profilesProvider.overrideWith(TestProfiles.new),
+            setupActionProvider.overrideWith(() => scopedAction),
+            coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
+          ],
+        );
+        addTearDown(scoped.dispose);
+        scoped.read(setupActionProvider.notifier);
+        scoped.read(patchClashConfigProvider.notifier).value =
+            const PatchClashConfig(mixedPort: 7891, allowLan: false);
+
+        await scopedAction.updateConfig();
+        final zeroParams =
+            verify(() => core.updateConfig(captureAny())).captured.single
+                as UpdateParams;
+        expect(zeroParams.mixedPort, 0);
+        expect(scoped.read(patchClashConfigProvider).mixedPort, 7891);
+        expect(scoped.read(effectiveMixedPortProvider), 0);
+        expect(scoped.read(updateParamsProvider).mixedPort, 0);
+
+        // Enabling allowLan restores the configured mixedPort.
+        scoped
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith(allowLan: true));
+        await scopedAction.updateConfig();
+        final lanParams =
+            verify(() => core.updateConfig(captureAny())).captured.single
+                as UpdateParams;
+        expect(lanParams.mixedPort, 7891);
+        expect(scoped.read(effectiveMixedPortProvider), 7891);
+        expect(scoped.read(updateParamsProvider).mixedPort, 7891);
+      },
+    );
   });
 
   group('recoverMissingProfile', () {
@@ -948,31 +1595,10 @@ void main() {
   });
 
   group('changeMode', () {
-    test('records the requested mode', () {
+    test('is a no-op and keeps Mode.rule locked', () {
       container.read(setupActionProvider.notifier).changeMode(Mode.direct);
+      expect(container.read(patchClashConfigProvider).mode, Mode.rule);
 
-      expect(container.read(patchClashConfigProvider).mode, Mode.direct);
-    });
-
-    test('leaving global alone keeps the selected group', () {
-      final profile = Profile.normal(
-        label: 'p',
-      ).copyWith(id: 1, currentGroupName: 'Manual');
-      final scoped = ProviderContainer(
-        overrides: [
-          profilesProvider.overrideWith(() => TestProfiles([profile])),
-          currentProfileIdProvider.overrideWithBuild((_, _) => profile.id),
-          setupActionProvider.overrideWith(TestSetupAction.new),
-        ],
-      );
-      addTearDown(scoped.dispose);
-
-      scoped.read(setupActionProvider.notifier).changeMode(Mode.rule);
-
-      expect(scoped.read(currentProfileProvider)?.currentGroupName, 'Manual');
-    });
-
-    test('global mode also selects the global group', () {
       final profile = Profile.normal(
         label: 'p',
       ).copyWith(id: 1, currentGroupName: 'Manual');
@@ -987,11 +1613,8 @@ void main() {
 
       scoped.read(setupActionProvider.notifier).changeMode(Mode.global);
 
-      expect(scoped.read(patchClashConfigProvider).mode, Mode.global);
-      expect(
-        scoped.read(currentProfileProvider)?.currentGroupName,
-        GroupName.GLOBAL.name,
-      );
+      expect(scoped.read(patchClashConfigProvider).mode, Mode.rule);
+      expect(scoped.read(currentProfileProvider)?.currentGroupName, 'Manual');
     });
   });
 
@@ -1038,11 +1661,11 @@ void main() {
 
   group('applyIfGlobalRulesUsed', () {
     for (final (name, profile, applies) in [
-      ('a standard extension', Profile.normal(label: 'p'), true),
+      ('a profile without a script', Profile.normal(label: 'p'), true),
       (
-        'a script extension',
-        Profile.normal(label: 'p').copyWith(extendType: ExtendType.script),
-        false,
+        'a profile running a script',
+        Profile.normal(label: 'p').copyWith(scriptId: 1),
+        true,
       ),
       ('a custom profile', Profile.custom(label: 'p'), false),
     ]) {
@@ -1072,7 +1695,7 @@ void main() {
     setUpAll(() async {
       tempDir = Directory.systemTemp.createTempSync('setup_action_test');
       await useAppPaths(tempDir);
-      await AppLocalizations.load(const Locale('en'));
+      loadAppLocalizations(const Locale('en'));
       originalLastConfigMd5 = globalState.lastConfigMd5;
       globalState.packageInfo = PackageInfo(
         appName: 'FlClash',
@@ -1098,7 +1721,6 @@ void main() {
       profileId: null,
       profileLastUpdateDate: null,
       profileType: ProfileType.file,
-      extendType: ExtendType.standard,
       rules: [],
       proxyGroups: [],
       addedRules: [],
@@ -1325,7 +1947,7 @@ void main() {
       await leaveEditor();
       verifyNever(() => core.getProfileBase(any()));
 
-      setupState = setupState.copyWith(matchTarget: 'DIRECT');
+      setupState = setupState.copyWith(exitTargets: {'MATCH': 'DIRECT'});
       scoped.invalidate(setupStateProvider);
       await leaveEditor();
       verify(() => core.getProfileBase(any())).called(1);
@@ -1531,6 +2153,78 @@ void main() {
       expect(shownGroups(), ['Proxy']);
     });
 
+    test('custom exits of a merged profile read its outbounds once per '
+        'profile file', () async {
+      final profile = Profile.normal(label: 'p');
+      final core = _MockCoreHandlerInterface();
+      var digest = 'd1';
+      when(() => core.getProfileBase(any())).thenAnswer(
+        (_) async => ProfileBase(
+          config: const {},
+          digest: digest,
+          matchRules: const ['MATCH,Final'],
+        ),
+      );
+      when(() => core.getProfileOutbounds(any())).thenAnswer(
+        (_) async => {
+          'proxies': [
+            {'name': 'HK', 'type': 'ss'},
+          ],
+          'proxy-groups': [
+            {'name': 'Final', 'type': 'select'},
+          ],
+        },
+      );
+      final pushed = <SetupParams>[];
+      when(() => core.setupConfig(any())).thenAnswer((invocation) async {
+        pushed.add(invocation.positionalArguments.single as SetupParams);
+      });
+      final scoped = ProviderContainer(
+        overrides: [
+          profilesProvider.overrideWith(() => TestProfiles([profile])),
+          currentProfileIdProvider.overrideWithBuild((_, _) => profile.id),
+          setupStateProvider.overrideWith(
+            (_, profileId) => nullProfileSetupState.copyWith(
+              profileId: profileId,
+              addedRules: const [
+                Rule(
+                  ruleAction: RuleAction.DOMAIN,
+                  content: 'a.example',
+                  ruleTarget: 'Media',
+                  customExit: true,
+                ),
+                Rule(
+                  ruleAction: RuleAction.DOMAIN,
+                  content: 'b.example',
+                  ruleTarget: 'AI',
+                  customExit: true,
+                ),
+              ],
+              exitTargets: const {'AI': 'HK', 'Media': 'Gone'},
+            ),
+          ),
+          coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
+          setupActionProvider.overrideWith(SetupAction.new),
+        ],
+      );
+      addTearDown(scoped.dispose);
+      final setupAction = scoped.read(setupActionProvider.notifier);
+      addTearDown(() => globalState.lastConfigCounts = null);
+
+      expect(await setupAction.applyProfile(force: true), isTrue);
+      final overlay = loadYaml(pushed.last.base!.overlay) as YamlMap;
+      expect(overlay['rules'], [
+        'DOMAIN,a.example,Final',
+        'DOMAIN,b.example,HK',
+      ]);
+      await setupAction.applyProfile(force: true);
+      verify(() => core.getProfileOutbounds(any())).called(1);
+
+      digest = 'd2';
+      await setupAction.applyProfile(force: true);
+      verify(() => core.getProfileOutbounds(any())).called(1);
+    });
+
     test('a profile file leaves its bulk sections in the Core and records '
         'what the Core was handed', () async {
       final profile = Profile.normal(label: 'p');
@@ -1550,6 +2244,9 @@ void main() {
       when(() => core.setupConfig(any())).thenAnswer((invocation) async {
         pushed.add(invocation.positionalArguments.single as SetupParams);
       });
+      when(
+        () => core.getProfileOutbounds(any()),
+      ).thenAnswer((_) async => const <String, dynamic>{});
       final configFile = File(await appPath.configFilePath);
       await configFile.writeAsString('previous');
       final scoped = ProviderContainer(
@@ -1559,7 +2256,11 @@ void main() {
           setupStateProvider.overrideWith(
             (_, profileId) => nullProfileSetupState.copyWith(
               profileId: profileId,
-              addedRules: [Rule.parse('DOMAIN,added.test,MATCH')],
+              addedRules: [
+                Rule.parse(
+                  'DOMAIN,added.test,MATCH',
+                ).copyWith(customExit: true),
+              ],
             ),
           ),
           coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
@@ -1931,6 +2632,95 @@ void main() {
       expect(group['include-all-providers'], isTrue);
     });
 
+    test('without a profile the Core still opens the mixed port and forwards '
+        'effectiveProxyCredentials', () async {
+      final core = _MockCoreHandlerInterface();
+      final scoped = ProviderContainer(
+        overrides: [
+          coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
+          setupActionProvider.overrideWith(SetupAction.new),
+          effectiveProxyCredentialsProvider.overrideWithValue(const [
+            'flclash:session-secret',
+          ]),
+        ],
+      );
+      addTearDown(scoped.dispose);
+
+      final res = await scoped
+          .read(setupActionProvider.notifier)
+          .getProfile(
+            setupState: nullProfileSetupState,
+            patchConfig: const PatchClashConfig(mixedPort: 7899),
+          );
+      final config = loadYaml(res.yaml) as YamlMap;
+
+      verifyNever(() => core.readConfig(any()));
+      expect(config['mixed-port'], 7899);
+      expect(config['authentication'], ['flclash:session-secret']);
+      expect(config['skip-auth-prefixes'], isEmpty);
+      expect(res.md5, isNotEmpty);
+    });
+
+    test(
+      'Android getProfileWithId & applyProfile pass mixed-port 0 and strip untrusted listeners while keeping stored mixedPort',
+      () async {
+        final profile = Profile.normal(label: 'android-sub');
+        final core = _MockCoreHandlerInterface();
+        when(() => core.getProfileBase(any())).thenAnswer(
+          (_) async => const ProfileBase(
+            config: {
+              'external-doh-server': '/dns-query',
+              'dns': {'enable': true, 'listen': '127.0.0.1:1053'},
+              'listeners': [
+                {'type': 'mixed', 'name': 'extra', 'port': 1234},
+              ],
+            },
+            digest: 'd-android',
+          ),
+        );
+        SetupBase? capturedBase;
+        when(() => core.buildProfile(any())).thenAnswer((invocation) async {
+          capturedBase = invocation.positionalArguments.single as SetupBase;
+          final built = File(
+            join(
+              await appPath.homeDirPath,
+              coreSpillDirectoryName,
+              'android.yaml',
+            ),
+          );
+          await built.create(recursive: true);
+          await built.writeAsString(capturedBase!.overlay);
+          return built.path;
+        });
+        final scoped = ProviderContainer(
+          overrides: [
+            androidPlatformProvider.overrideWithValue(true),
+            profilesProvider.overrideWith(() => TestProfiles([profile])),
+            setupStateProvider.overrideWith(
+              (_, profileId) =>
+                  nullProfileSetupState.copyWith(profileId: profileId),
+            ),
+            coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
+            setupActionProvider.overrideWith(SetupAction.new),
+          ],
+        );
+        addTearDown(scoped.dispose);
+        scoped.listen(patchClashConfigProvider, (_, _) {});
+        scoped.read(patchClashConfigProvider.notifier).value =
+            const PatchClashConfig(mixedPort: 7899, allowLan: false);
+
+        final yaml = await scoped
+            .read(setupActionProvider.notifier)
+            .getProfileWithId(profile.id);
+        final parsed = loadYaml(yaml) as YamlMap;
+        expect(parsed['mixed-port'], 0);
+        expect(parsed['external-doh-server'], '');
+        expect(parsed['listeners'], isEmpty);
+        expect(parsed['dns']['listen'], '');
+        expect(scoped.read(patchClashConfigProvider).mixedPort, 7899);
+      },
+    );
+
     test('only a subscription profile runs its script extension', () async {
       final engine = scriptEvaluator;
       addTearDown(() => scriptEvaluator = engine);
@@ -1960,7 +2750,6 @@ void main() {
             setupState: nullProfileSetupState.copyWith(
               profileId: 5,
               profileType: type,
-              extendType: ExtendType.script,
               script: script,
             ),
             patchConfig: const PatchClashConfig(),
@@ -1973,6 +2762,58 @@ void main() {
       await build(ProfileType.file);
       expect(evaluated, hasLength(1));
       verify(() => core.readConfig(any())).called(1);
+    });
+
+    test('puts the added rules ahead of what the script returns', () async {
+      final engine = scriptEvaluator;
+      addTearDown(() => scriptEvaluator = engine);
+      scriptEvaluator =
+          ({required String script, required String config}) async =>
+              json.encode({
+                'rules': ['DOMAIN,script.com,DIRECT', 'MATCH,FromScript'],
+              });
+      final script = await Script(
+        id: 78,
+        label: 'script',
+        lastUpdateTime: DateTime(2026),
+      ).save('const main = (config) => config;');
+      final core = _MockCoreHandlerInterface();
+      when(() => core.readConfig(any())).thenAnswer(
+        (_) async => {
+          'rules': ['MATCH,FromProfile'],
+        },
+      );
+      final scoped = ProviderContainer(
+        overrides: [
+          coreHandlerProvider.overrideWithValue(CoreController.scoped(core)),
+          setupActionProvider.overrideWith(SetupAction.new),
+        ],
+      );
+      addTearDown(scoped.dispose);
+
+      final res = await scoped
+          .read(setupActionProvider.notifier)
+          .getProfile(
+            setupState: nullProfileSetupState.copyWith(
+              profileId: 5,
+              script: script,
+              addedRules: [
+                Rule.parse('DOMAIN,added.com,REJECT', id: 1),
+                Rule.parse(
+                  'DOMAIN,placeholder.com,MATCH',
+                  id: 2,
+                ).copyWith(customExit: true),
+              ],
+            ),
+            patchConfig: const PatchClashConfig(),
+          );
+
+      expect((loadYaml(res.yaml) as YamlMap)['rules'], [
+        'DOMAIN,added.com,REJECT',
+        'DOMAIN,placeholder.com,FromScript',
+        'DOMAIN,script.com,DIRECT',
+        'MATCH,FromScript',
+      ]);
     });
 
     test(

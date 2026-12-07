@@ -82,18 +82,21 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  test('a running core reports the mixed port as the proxy target', () {
-    container.read(runTimeProvider.notifier).value = 1;
-    container.read(networkSettingProvider.notifier).value = const NetworkProps()
-        .copyWith(systemProxy: true);
-    container.read(patchClashConfigProvider.notifier).value =
-        const PatchClashConfig().copyWith(mixedPort: 7892);
+  test(
+    'proxyStateProvider locks systemProxy to false even if mutated in config',
+    () {
+      container.read(runTimeProvider.notifier).value = 1;
+      container.read(networkSettingProvider.notifier).value =
+          const NetworkProps().copyWith(systemProxy: true);
+      container.read(patchClashConfigProvider.notifier).value =
+          const PatchClashConfig().copyWith(mixedPort: 7892);
 
-    final state = container.read(proxyStateProvider);
-    expect(state.isStart, isTrue);
-    expect(state.systemProxy, isTrue);
-    expect(state.port, 7892);
-  });
+      final state = container.read(proxyStateProvider);
+      expect(state.isStart, isTrue);
+      expect(state.systemProxy, isFalse);
+      expect(state.port, 7892);
+    },
+  );
 
   test('an excluded SSID suspends the system proxy', () {
     final suspended = ProviderContainer(

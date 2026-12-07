@@ -19,6 +19,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -47,7 +50,7 @@
             <meta-data
                 android:name="io.flutter.embedding.android.NormalTheme"
                 android:resource="@style/NormalTheme" />
-            <!-- install-config links go through app_links; Flutter would also push them as routes. -->
+            <!-- install-config links go through LinkPlugin; Flutter would also push them as routes. -->
             <meta-data
                 android:name="flutter_deeplinking_enabled"
                 android:value="false" />
@@ -67,8 +70,6 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
 
-                <data android:scheme="clash" />
-                <data android:scheme="clashmeta" />
                 <data android:scheme="flclash" />
 
                 <data android:host="install-config" />
@@ -78,21 +79,8 @@
         <activity
             android:name=".QuickActionActivity"
             android:excludeFromRecents="true"
-            android:exported="true"
-            android:theme="@style/TransparentTheme">
-            <intent-filter>
-                <category android:name="android.intent.category.DEFAULT" />
-                <action android:name="${applicationId}.action.START" />
-            </intent-filter>
-            <intent-filter>
-                <category android:name="android.intent.category.DEFAULT" />
-                <action android:name="${applicationId}.action.STOP" />
-            </intent-filter>
-            <intent-filter>
-                <category android:name="android.intent.category.DEFAULT" />
-                <action android:name="${applicationId}.action.TOGGLE" />
-            </intent-filter>
-        </activity>
+            android:exported="false"
+            android:theme="@style/TransparentTheme" />
 
         <service
             android:name=".TileService"
@@ -111,13 +99,7 @@
         <receiver
             android:name=".ServiceBroadcastReceiver"
             android:enabled="true"
-            android:exported="true"
-            android:permission="${applicationId}.permission.RECEIVE_BROADCASTS">
-            <intent-filter>
-                <action android:name="${applicationId}.intent.action.VPN_START_REQUESTED" />
-                <action android:name="${applicationId}.intent.action.VPN_REVOKED" />
-            </intent-filter>
-        </receiver>
+            android:exported="false" />
 
         <meta-data
             android:name="flutterEmbedding"

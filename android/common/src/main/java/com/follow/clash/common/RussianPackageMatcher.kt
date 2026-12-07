@@ -14,19 +14,40 @@ import android.os.Build
  *    `psb.market.app`, `logo.com.mbanking`, etc.).
  * 2. Any installed package under Russian top-level package roots (`ru.*`, `su.*`)
  *    that requests `INTERNET`.
- * 3. Any installed package with `INTERNET` whose installer source is RuStore
- *    (`ru.vk.store`), catching renamed banking/fintech APKs distributed via
- *    RuStore regardless of package prefix.
+ * 3. Any installed package with `INTERNET` whose installer source is a Russian
+ *    domestic app store (RuStore, NashStore, RuMarket), catching renamed
+ *    banking/fintech APKs regardless of package prefix.
  *
  * Browsers (including `com.yandex.browser*` and `ru.mail.browser`) and global
  * apps that users rely on VPN to reach are explicitly skipped so blocked sites
- * continue working inside mobile browsers even when installed from RuStore.
+ * continue working inside mobile browsers even when installed from Russian stores.
  */
 object RussianPackageMatcher {
+
+    internal data class PackageDescriptor(
+        val packageName: String,
+        val hasInternetPermission: Boolean,
+    )
+
+    internal interface PackageQuerySource {
+        fun listInstalledPackages(): List<PackageDescriptor>
+
+        fun isPackageInstalled(packageName: String): Boolean
+
+        fun getPackageWithPermissions(packageName: String): PackageDescriptor?
+
+        fun queryInstallerPackages(packageName: String): Set<String>
+
+        fun log(message: String)
+    }
 
     val RUSTORE_INSTALLERS: Set<String> = setOf(
         "ru.vk.store",
         "ru.rustore.sdk",
+        "com.nashstore",
+        "com.nashstore.app",
+        "ru.play.market.app",
+        "ru.rumarket",
     )
 
     private val SKIPPED_PREFIXES: List<String> = listOf(
@@ -187,11 +208,22 @@ object RussianPackageMatcher {
     fun findInstalledRussianPackages(
         packageManager: PackageManager,
         appPackageName: String,
+    ): Set<String> = findInstalledRussianPackages(
+        source = AndroidPackageQuerySource(packageManager),
+        appPackageName = appPackageName,
+    )
+
+    internal fun findInstalledRussianPackages(
+        source: PackageQuerySource,
+        appPackageName: String,
     ): Set<String> {
-        val packages = runCatching { getInstalledPackagesWithPermissions(packageManager) }
-            .getOrDefault(emptyList())
-        if (packages.isEmpty()) {
-            return emptySet()
+        val packages = source.listInstalledPackages()
+        if (packages.none { it.packageName.isNotBlank() && it.packageName != appPackageName }) {
+            source.log(
+                "RussianPackageMatcher: bulk package enumeration returned ${packages.size} item(s); " +
+                    "probing curated non-ru packages individually",
+            )
+            return probeCuratedNonRuPackages(source, appPackageName)
         }
         val matched = LinkedHashSet<String>()
         for (info in packages) {
@@ -203,22 +235,125 @@ object RussianPackageMatcher {
                 matched.add(pkg)
                 continue
             }
-            val hasInternet = info.requestedPermissions
-                ?.contains(Manifest.permission.INTERNET) == true
-            if (!hasInternet) {
+            if (!info.hasInternetPermission) {
                 continue
             }
             if (matchesRussianRootPrefix(pkg)) {
                 matched.add(pkg)
                 continue
             }
-            val installers = queryInstallerPackages(packageManager, pkg)
+            val installers = source.queryInstallerPackages(pkg)
             if (installers.any(RUSTORE_INSTALLERS::contains)) {
                 matched.add(pkg)
             }
         }
         return matched
     }
+
+    fun isInstalledPackageRussian(
+        packageManager: PackageManager,
+        packageName: String,
+        appPackageName: String,
+    ): Boolean = isInstalledPackageRussian(
+        source = AndroidPackageQuerySource(packageManager),
+        packageName = packageName,
+        appPackageName = appPackageName,
+    )
+
+    internal fun isInstalledPackageRussian(
+        source: PackageQuerySource,
+        packageName: String,
+        appPackageName: String,
+    ): Boolean {
+        if (packageName.isBlank() ||
+            packageName == appPackageName ||
+            packageName == ANDROID_PACKAGE_NAME ||
+            isSkipped(packageName)
+        ) {
+            return false
+        }
+        if (CURATED_NON_RU_PACKAGES.contains(packageName)) {
+            return source.isPackageInstalled(packageName)
+        }
+        val info = source.getPackageWithPermissions(packageName) ?: return false
+        if (!info.hasInternetPermission) {
+            return false
+        }
+        if (matchesRussianRootPrefix(packageName)) {
+            return true
+        }
+        return source.queryInstallerPackages(packageName).any(RUSTORE_INSTALLERS::contains)
+    }
+
+    private fun probeCuratedNonRuPackages(
+        source: PackageQuerySource,
+        appPackageName: String,
+    ): Set<String> {
+        val matched = LinkedHashSet<String>()
+        for (pkg in CURATED_NON_RU_PACKAGES) {
+            if (pkg == appPackageName || isSkipped(pkg)) {
+                continue
+            }
+            if (source.isPackageInstalled(pkg)) {
+                matched.add(pkg)
+            }
+        }
+        return matched
+    }
+
+    private class AndroidPackageQuerySource(
+        private val packageManager: PackageManager,
+    ) : PackageQuerySource {
+        override fun listInstalledPackages(): List<PackageDescriptor> =
+            runCatching { getInstalledPackagesWithPermissions(packageManager) }
+                .getOrDefault(emptyList())
+                .map { info ->
+                    PackageDescriptor(
+                        packageName = info.packageName.orEmpty(),
+                        hasInternetPermission = info.requestedPermissions
+                            ?.contains(Manifest.permission.INTERNET) == true,
+                    )
+                }
+
+        override fun isPackageInstalled(packageName: String): Boolean =
+            getPackageInfoCompat(packageManager, packageName, 0) != null
+
+        override fun getPackageWithPermissions(packageName: String): PackageDescriptor? {
+            val info = getPackageInfoCompat(
+                packageManager = packageManager,
+                packageName = packageName,
+                flags = PackageManager.GET_PERMISSIONS,
+            ) ?: return null
+            return PackageDescriptor(
+                packageName = info.packageName.orEmpty(),
+                hasInternetPermission = info.requestedPermissions
+                    ?.contains(Manifest.permission.INTERNET) == true,
+            )
+        }
+
+        override fun queryInstallerPackages(packageName: String): Set<String> =
+            RussianPackageMatcher.queryInstallerPackages(packageManager, packageName)
+
+        override fun log(message: String) {
+            GlobalState.log(message)
+        }
+    }
+
+    private fun getPackageInfoCompat(
+        packageManager: PackageManager,
+        packageName: String,
+        flags: Int,
+    ): PackageInfo? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(flags.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, flags)
+        }
+    }.getOrNull()
 
     private fun getInstalledPackagesWithPermissions(
         packageManager: PackageManager,

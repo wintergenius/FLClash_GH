@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/release_asset.dart';
+import 'package:fl_clash/common/release_version.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:fl_clash/state.dart';
@@ -13,8 +15,14 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' show join;
 
 class Request {
+  static const _releasesPerPage = 100;
+  static const _releasePages = 5;
+
   late final Dio dio;
   late final Dio _clashDio;
+
+  @visibleForTesting
+  Dio get clashDio => _clashDio;
 
   /// Refuses an untrusted certificate even with the certificate check turned
   /// off, because what it fetches is installed, on Windows as administrator.
@@ -28,27 +36,97 @@ class Request {
     _read = read;
   }
 
+  @visibleForTesting
+  void detach() {
+    _read = null;
+  }
+
   Request() {
-    dio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
+    dio = createProxyAwareDio(BaseOptions(headers: {'User-Agent': browserUa}));
     _clashDio = Dio();
-    _clashDio.httpClientAdapter = IOHttpClientAdapter(
+    _clashDio.httpClientAdapter = ProxyAwareHttpClientAdapter(
+      cacheKey: _proxyCacheKey,
       createHttpClient: () {
         final client = HttpClient();
         client.findProxy = (Uri uri) {
           client.userAgent = globalState.ua;
           return _findProxy(uri);
         };
+        if (_read case final read?) {
+          FlClashHttpOverrides.configureProxyAuth(client, read);
+          FlClashHttpOverrides.configureLocalProxyTransport(
+            client,
+            read,
+            badCertificateCallback: (certificate, host, port) =>
+                FlClashHttpOverrides.allowBadCertificateForReader(
+                  read,
+                  certificate,
+                  host,
+                  port,
+                ),
+          );
+        }
         return client;
       },
     );
     releaseDio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
-    releaseDio.httpClientAdapter = IOHttpClientAdapter(
+    releaseDio.httpClientAdapter = ProxyAwareHttpClientAdapter(
+      cacheKey: _proxyCacheKey,
       createHttpClient: () {
-        return HttpClient()
-          ..badCertificateCallback = ((_, _, _) => false)
+        bool rejectBadCert(X509Certificate _, String _, int _) => false;
+        final client = HttpClient()
+          ..connectionFactory = null
+          ..badCertificateCallback = rejectBadCert
           ..findProxy = _findProxy;
+        if (_read case final read?) {
+          FlClashHttpOverrides.configureProxyAuth(client, read);
+          FlClashHttpOverrides.configureLocalProxyTransport(
+            client,
+            read,
+            badCertificateCallback: rejectBadCert,
+          );
+        }
+        return client;
       },
     );
+  }
+
+  /// Creates a [Dio] instance backed by [ProxyAwareHttpClientAdapter] so
+  /// long-lived callers (such as WebDAV) rotate their [HttpClient] cleanly
+  /// whenever local proxy credentials or mixed-port settings change.
+  Dio createProxyAwareDio([BaseOptions? options]) {
+    final client = Dio(options);
+    client.httpClientAdapter = ProxyAwareHttpClientAdapter(
+      cacheKey: _proxyCacheKey,
+      createHttpClient: () {
+        final httpClient = HttpClient();
+        if (_read case final read?) {
+          httpClient.findProxy = _findProxy;
+          FlClashHttpOverrides.configureProxyAuth(httpClient, read);
+          FlClashHttpOverrides.configureLocalProxyTransport(
+            httpClient,
+            read,
+            badCertificateCallback: (certificate, host, port) =>
+                FlClashHttpOverrides.allowBadCertificateForReader(
+                  read,
+                  certificate,
+                  host,
+                  port,
+                ),
+          );
+        }
+        return httpClient;
+      },
+    );
+    return client;
+  }
+
+  Object? _proxyCacheKey() {
+    final read = _read;
+    if (read == null) {
+      return null;
+    }
+    return FlClashHttpOverrides.proxyAuthCacheKeyForReader(read);
   }
 
   String _findProxy(Uri uri) {
@@ -88,7 +166,10 @@ class Request {
     return hwidManager.getHeaders();
   }
 
-  Future<Response<Uint8List>> getFileResponseForUrl(String url) async {
+  Future<Response<Uint8List>> getFileResponseForUrl(
+    String url, {
+    bool Function(Uri target)? validateRedirect,
+  }) async {
     try {
       final initialUri = Uri.tryParse(url);
       var currentUrl = url;
@@ -97,7 +178,8 @@ class Request {
 
       for (var hop = 0; hop <= 3; hop++) {
         final target = downloadTarget(currentUrl);
-        final attachSubHeaders = initialHeaders != null &&
+        final attachSubHeaders =
+            initialHeaders != null &&
             currentUri != null &&
             currentUri.scheme.toLowerCase() == 'https' &&
             initialUri != null &&
@@ -142,8 +224,9 @@ class Request {
               response: response,
             );
           }
-          final resolvedUri =
-              (currentUri ?? Uri.parse(currentUrl)).resolve(location.trim());
+          final resolvedUri = (currentUri ?? Uri.parse(currentUrl)).resolve(
+            location.trim(),
+          );
           if (initialUri?.scheme.toLowerCase() == 'https' &&
               resolvedUri.scheme.toLowerCase() != 'https') {
             throw DioException(
@@ -151,6 +234,14 @@ class Request {
               response: response,
               type: DioExceptionType.badResponse,
               error: 'Refusing insecure HTTPS-to-HTTP subscription redirect',
+            );
+          }
+          if (validateRedirect != null && !validateRedirect(resolvedUri)) {
+            throw DioException(
+              requestOptions: response.requestOptions,
+              response: response,
+              type: DioExceptionType.badResponse,
+              error: 'Refusing untrusted subscription redirect',
             );
           }
           currentUri = resolvedUri;
@@ -182,13 +273,88 @@ class Request {
   }
 
   /// Null when this build is current; throws when GitHub cannot be asked.
-  Future<Map<String, dynamic>?> checkForUpdate() async {
-    final release = await latestRelease();
-    final remoteVersion = release['tag_name'] as String;
-    final version = globalState.packageInfo.version;
-    final hasUpdate =
-        compareVersions(remoteVersion.replaceAll('v', ''), version) > 0;
-    return hasUpdate ? release : null;
+  Future<Map<String, dynamic>?> checkForUpdate(UpdateChannel channel) async {
+    final release = await newestRelease(channel);
+    final remote = ReleaseVersion.tryParse(release['tag_name'] as String);
+    final installed = installedReleaseVersion(globalState.packageInfo.version);
+    return remote != null && remote > installed ? release : null;
+  }
+
+  Future<Map<String, dynamic>> newestRelease(UpdateChannel channel) {
+    return switch (channel) {
+      UpdateChannel.stable => latestRelease(),
+      UpdateChannel.pre => newestOfAllReleases(),
+    };
+  }
+
+  /// `releases/latest` never names a prerelease, so this reads the list. The
+  /// feed answers without the hourly API quota but carries no release body,
+  /// and holds only GitHub's ten newest entries, so each can be probed.
+  Future<Map<String, dynamic>> newestOfAllReleases() async {
+    try {
+      for (var page = 1; page <= _releasePages; page++) {
+        final response = await dio.get<List<dynamic>>(
+          'https://api.github.com/repos/$repository/releases',
+          queryParameters: {'per_page': _releasesPerPage, 'page': page},
+          options: Options(responseType: ResponseType.json),
+        );
+        final listed = response.data!;
+        final releases = {
+          for (final release in listed)
+            if (release case {'draft': false, 'tag_name': final String tag})
+              tag: release as Map<String, dynamic>,
+        };
+        for (final tag in _candidates(releases.keys)) {
+          if (releases[tag] case {
+            'assets': final List<dynamic> assets,
+          } when _namesChecksums(assets, tag)) {
+            return releases[tag]!;
+          }
+        }
+        if (listed.length < _releasesPerPage) {
+          break;
+        }
+      }
+      throw FormatException('No ${appReleaseLine.name} release in the list');
+    } on DioException catch (error) {
+      commonPrint.log(
+        'release list API failed: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+    }
+    final response = await dio.get<String>(
+      'https://github.com/$repository/releases.atom',
+      options: Options(responseType: ResponseType.plain),
+    );
+    for (final tag in _candidates(releaseTagsOfFeed(response.data ?? ''))) {
+      if (await _hasChecksums(tag)) return {'tag_name': tag};
+    }
+    throw FormatException('No ${appReleaseLine.name} release in the feed');
+  }
+
+  Iterable<String> _candidates(Iterable<String> tags) =>
+      releaseTagsNewestFirst(tags, appReleaseLine).where(namesReleaseFiles);
+
+  bool _namesChecksums(List<dynamic> assets, String tag) {
+    final name = updateChecksumsName(tag);
+    return assets.any((asset) => asset is Map && asset['name'] == name);
+  }
+
+  /// The feed lists bare tags too, such as one whose release is still building.
+  Future<bool> _hasChecksums(String tag) async {
+    try {
+      await dio.headUri<void>(
+        releaseAssetUri(tag, updateChecksumsName(tag)),
+        options: Options(
+          followRedirects: false,
+          validateStatus: (status) => status != null && status < 400,
+        ),
+      );
+      return true;
+    } on DioException catch (error) {
+      if (error.response?.statusCode == HttpStatus.notFound) return false;
+      rethrow;
+    }
   }
 
   /// The release page redirect still answers once the hourly API quota is spent.
@@ -228,33 +394,39 @@ class Request {
     ProgressCallback? onReceiveProgress,
     CancelToken? cancelToken,
   }) async {
-    final sums = await releaseDio.getUri<String>(
-      releaseAssetUri(tag, releaseChecksumsName),
-      options: Options(responseType: ResponseType.plain),
-      cancelToken: cancelToken,
+    final checksums = updateChecksumsName(tag);
+    final sums = await _releaseFile(
+      checksums,
+      () => releaseDio.getUri<String>(
+        releaseAssetUri(tag, checksums),
+        options: Options(responseType: ResponseType.plain),
+        cancelToken: cancelToken,
+      ),
     );
     final expected = releaseChecksum(sums.data ?? '', name);
     if (expected == null) {
-      throw ReleaseNotVerifiedException(name);
+      throw ReleaseFileMissingException(name);
     }
     final path = join(directory, name);
     final uri = releaseAssetUri(tag, name);
-    if (app case final android?) {
-      await android.downloadFile(
-        uri,
-        path,
-        title: name,
-        onReceiveProgress: onReceiveProgress ?? (_, _) {},
-        cancelToken: cancelToken ?? CancelToken(),
-      );
-    } else {
-      await releaseDio.downloadUri(
-        uri,
-        path,
-        onReceiveProgress: onReceiveProgress,
-        cancelToken: cancelToken,
-      );
-    }
+    await _releaseFile(name, () async {
+      if (app case final android?) {
+        await android.downloadFile(
+          uri,
+          path,
+          title: name,
+          onReceiveProgress: onReceiveProgress ?? (_, _) {},
+          cancelToken: cancelToken ?? CancelToken(),
+        );
+      } else {
+        await releaseDio.downloadUri(
+          uri,
+          path,
+          onReceiveProgress: onReceiveProgress,
+          cancelToken: cancelToken,
+        );
+      }
+    });
     if (await fileSha256(path) != expected) {
       throw ReleaseNotVerifiedException(name);
     }
@@ -262,7 +434,353 @@ class Request {
   }
 }
 
+// DownloadManager reports an HTTP failure by its status code.
+Future<T> _releaseFile<T>(String name, Future<T> Function() fetch) async {
+  try {
+    return await fetch();
+  } on DioException catch (error) {
+    if (error.response?.statusCode == HttpStatus.notFound) {
+      throw ReleaseFileMissingException(name);
+    }
+    rethrow;
+  } on SystemDownloadException catch (error) {
+    if (error.reason == HttpStatus.notFound) {
+      throw ReleaseFileMissingException(name);
+    }
+    rethrow;
+  }
+}
+
 final request = Request();
+
+class _TrackedProxyDelegate {
+  _TrackedProxyDelegate(this.adapter);
+
+  final IOHttpClientAdapter adapter;
+  int inFlight = 0;
+  bool retired = false;
+  bool closed = false;
+
+  void retire() {
+    retired = true;
+    if (inFlight == 0) {
+      close(force: false);
+    }
+  }
+
+  void release() {
+    if (inFlight > 0) {
+      inFlight--;
+    }
+    if (retired && inFlight == 0) {
+      close(force: false);
+    }
+  }
+
+  void close({required bool force}) {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    adapter.close(force: force);
+  }
+}
+
+/// Recreates its backing [IOHttpClientAdapter] whenever the local proxy port or
+/// credentials change so Dart's append-only `HttpClient.addProxyCredentials`
+/// cache never keeps sending stale `Proxy-Authorization` headers, while
+/// ref-counting in-flight requests so superseded clients drain cleanly
+/// (including internal `407` retries and `3xx` redirects) before closing.
+class ProxyAwareHttpClientAdapter implements HttpClientAdapter {
+  ProxyAwareHttpClientAdapter({
+    required HttpClient Function() createHttpClient,
+    required Object? Function() cacheKey,
+  }) : _createHttpClient = createHttpClient,
+       _cacheKey = cacheKey;
+
+  final HttpClient Function() _createHttpClient;
+  final Object? Function() _cacheKey;
+  _TrackedProxyDelegate? _active;
+  final Set<_TrackedProxyDelegate> _draining = {};
+  Object? _lastKey;
+  bool _closed = false;
+
+  @visibleForTesting
+  int get drainingCount => _draining.length;
+
+  _TrackedProxyDelegate _currentDelegate() {
+    final key = _cacheKey();
+    final existing = _active;
+    if (existing != null && key == _lastKey) {
+      return existing;
+    }
+    if (existing != null) {
+      existing.retire();
+      if (!existing.closed) {
+        _draining.add(existing);
+      }
+    }
+    _lastKey = key;
+    return _active = _TrackedProxyDelegate(
+      IOHttpClientAdapter(createHttpClient: _createHttpClient),
+    );
+  }
+
+  void _release(_TrackedProxyDelegate delegate) {
+    delegate.release();
+    if (delegate.closed) {
+      _draining.remove(delegate);
+    }
+  }
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    if (_closed) {
+      throw StateError('HttpClientAdapter is closed');
+    }
+    final delegate = _currentDelegate();
+    delegate.inFlight++;
+    var cancelled = false;
+    var listened = false;
+    var abandoned = false;
+    var released = false;
+    ResponseBody? fetchedBody;
+
+    void releaseOnce() {
+      if (released) {
+        return;
+      }
+      released = true;
+      _release(delegate);
+    }
+
+    void abandonUnlistenedBody() {
+      final raw = fetchedBody;
+      if (raw == null || listened || abandoned || released) {
+        return;
+      }
+      abandoned = true;
+      unawaited(
+        raw.stream
+            .listen((_) {}, onError: (_, _) {})
+            .cancel()
+            .catchError((_) {}),
+      );
+      releaseOnce();
+    }
+
+    if (cancelFuture case final cancel?) {
+      unawaited(
+        cancel.then<void>(
+          (_) {
+            cancelled = true;
+            abandonUnlistenedBody();
+          },
+          onError: (_, _) {
+            cancelled = true;
+            abandonUnlistenedBody();
+          },
+        ),
+      );
+    }
+
+    final ResponseBody body;
+    try {
+      body = await delegate.adapter.fetch(options, requestStream, cancelFuture);
+    } catch (_) {
+      releaseOnce();
+      rethrow;
+    }
+    fetchedBody = body;
+
+    if (cancelled) {
+      abandonUnlistenedBody();
+      return ResponseBody(
+        const Stream<Uint8List>.empty(),
+        body.statusCode,
+        headers: body.headers,
+        statusMessage: body.statusMessage,
+        isRedirect: body.isRedirect,
+        redirects: body.redirects,
+      )..extra = body.extra;
+    }
+
+    return ResponseBody(
+      _ReleaseOnFinishStream(
+        body.stream,
+        releaseOnce,
+        onListen: () {
+          listened = true;
+        },
+        isAbandoned: () => abandoned,
+      ),
+      body.statusCode,
+      headers: body.headers,
+      statusMessage: body.statusMessage,
+      isRedirect: body.isRedirect,
+      redirects: body.redirects,
+      onClose: () {
+        if (!listened) {
+          abandonUnlistenedBody();
+          return;
+        }
+        releaseOnce();
+      },
+    )..extra = body.extra;
+  }
+
+  @override
+  void close({bool force = false}) {
+    _closed = true;
+    _active?.close(force: force);
+    _active = null;
+    for (final delegate in [..._draining]) {
+      delegate.close(force: force);
+    }
+    _draining.clear();
+  }
+}
+
+class _ReleaseOnFinishStream extends Stream<Uint8List> {
+  _ReleaseOnFinishStream(
+    this._source,
+    this._onFinish, {
+    this.onListen,
+    this.isAbandoned,
+  });
+
+  final Stream<Uint8List> _source;
+  final void Function() _onFinish;
+  final void Function()? onListen;
+  final bool Function()? isAbandoned;
+
+  @override
+  StreamSubscription<Uint8List> listen(
+    void Function(Uint8List event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    if (isAbandoned?.call() ?? false) {
+      return const Stream<Uint8List>.empty().listen(
+        onData,
+        onError: onError,
+        onDone: onDone,
+        cancelOnError: cancelOnError,
+      );
+    }
+    onListen?.call();
+    var finished = false;
+    void finishOnce() {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      _onFinish();
+    }
+
+    final cancelOnErr = cancelOnError ?? false;
+    return _ReleaseOnCancelSubscription(
+      _source.listen(
+        onData,
+        onError: (Object error, StackTrace stackTrace) {
+          if (cancelOnErr) {
+            finishOnce();
+          }
+          if (onError is void Function(Object, StackTrace)) {
+            onError(error, stackTrace);
+          } else if (onError is void Function(Object)) {
+            onError(error);
+          } else {
+            Zone.current.handleUncaughtError(error, stackTrace);
+          }
+        },
+        onDone: () {
+          finishOnce();
+          onDone?.call();
+        },
+        cancelOnError: cancelOnErr,
+      ),
+      finishOnce,
+      cancelOnErr,
+    );
+  }
+}
+
+class _ReleaseOnCancelSubscription implements StreamSubscription<Uint8List> {
+  _ReleaseOnCancelSubscription(
+    this._inner,
+    this._finishOnce,
+    this._cancelOnErr,
+  );
+
+  final StreamSubscription<Uint8List> _inner;
+  final void Function() _finishOnce;
+  final bool _cancelOnErr;
+
+  @override
+  Future<void> cancel() {
+    return _inner.cancel().whenComplete(_finishOnce);
+  }
+
+  @override
+  void onData(void Function(Uint8List data)? handleData) =>
+      _inner.onData(handleData);
+
+  @override
+  void onError(Function? handleError) {
+    _inner.onError((Object error, StackTrace stackTrace) {
+      if (_cancelOnErr) {
+        _finishOnce();
+      }
+      if (handleError is void Function(Object, StackTrace)) {
+        handleError(error, stackTrace);
+      } else if (handleError is void Function(Object)) {
+        handleError(error);
+      } else {
+        Zone.current.handleUncaughtError(error, stackTrace);
+      }
+    });
+  }
+
+  @override
+  void onDone(void Function()? handleDone) {
+    _inner.onDone(() {
+      _finishOnce();
+      handleDone?.call();
+    });
+  }
+
+  @override
+  void pause([Future<void>? resumeSignal]) => _inner.pause(resumeSignal);
+
+  @override
+  void resume() => _inner.resume();
+
+  @override
+  bool get isPaused => _inner.isPaused;
+
+  @override
+  Future<E> asFuture<E>([E? futureValue]) =>
+      _inner.asFuture(futureValue).whenComplete(_finishOnce);
+}
+
+final _feedLink = RegExp(r'<link\b[^>]*\bhref="([^"]+)"');
+
+@visibleForTesting
+Iterable<String> releaseTagsOfFeed(String feed) sync* {
+  for (final match in _feedLink.allMatches(feed)) {
+    final segments = Uri.tryParse(match[1]!)?.pathSegments ?? const [];
+    final tagIndex = segments.indexOf('tag') + 1;
+    if (tagIndex > 0 && tagIndex < segments.length) {
+      yield segments[tagIndex];
+    }
+  }
+}
 
 /// Some subscription servers send a gzip or zlib body without saying so in
 /// Content-Encoding, which is the only signal dart:io decompresses on.

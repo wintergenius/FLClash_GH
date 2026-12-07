@@ -25,6 +25,7 @@ class _RecordingProfilesAction extends ProfilesAction {
     String link, {
     String? label,
     String ageSecretKey = '',
+    bool trustedOnly = false,
   }) async {
     singles.add(link);
     ageSecretKeys.add(ageSecretKey);
@@ -152,7 +153,7 @@ void main() {
     expect(tester.takeException(), null);
   });
 
-  testWidgets('the link import passes the age secret key along', (
+  testWidgets('the link import hides the age secret key field by default', (
     tester,
   ) async {
     final action = _RecordingProfilesAction();
@@ -163,14 +164,14 @@ void main() {
     final l10n = currentAppLocalizations;
     await tester.tap(find.text(l10n.link));
     await tester.pumpAndSettle();
+    expect(_field(l10n.ageSecretKey), findsNothing);
     await tester.enterText(_field(l10n.link), 'https://example.com/sub');
-    await tester.enterText(_field(l10n.ageSecretKey), ' AGE-SECRET-KEY-1A ');
     await tester.pump();
     await tester.tap(find.text(l10n.submit));
     await tester.pumpAndSettle();
 
     expect(action.singles, ['https://example.com/sub']);
-    expect(action.ageSecretKeys, ['AGE-SECRET-KEY-1A']);
+    expect(action.ageSecretKeys, ['']);
     expect(tester.takeException(), null);
   });
 

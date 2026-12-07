@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/form/form.dart';
@@ -10,7 +8,6 @@ import 'package:fl_clash/views/config/tun.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path/path.dart' show dirname, join;
 
 typedef _VpnUpdate<T> = VpnProps Function(VpnProps state, T value);
 
@@ -61,73 +58,6 @@ ConfigToggleItem _networkToggle({
   );
 }
 
-class VPNItem extends ConsumerWidget {
-  const VPNItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => 'VPN',
-      select: (state) => state.enable,
-      update: (state, value) => state.copyWith(enable: value),
-    );
-  }
-}
-
-class TUNItem extends ConsumerWidget {
-  const TUNItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigToggleItem(
-      title: (l) => l.tun,
-      selector: patchClashConfigProvider.select((state) => state.tun.enable),
-      onChanged: _tunWriter(
-        (state, value) => state.copyWith.tun(enable: value),
-      ),
-    );
-  }
-}
-
-class AllowBypassItem extends ConsumerWidget {
-  const AllowBypassItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.allowBypass,
-      select: (state) => state.allowBypass,
-      update: (state, value) => state.copyWith(allowBypass: value),
-    );
-  }
-}
-
-class VpnSystemProxyItem extends ConsumerWidget {
-  const VpnSystemProxyItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _vpnToggle(
-      title: (l) => l.systemProxy,
-      select: (state) => state.systemProxy,
-      update: (state, value) => state.copyWith(systemProxy: value),
-    );
-  }
-}
-
-class SystemProxyItem extends ConsumerWidget {
-  const SystemProxyItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _networkToggle(
-      title: (l) => l.systemProxy,
-      select: (state) => state.systemProxy,
-      update: (state, value) => state.copyWith(systemProxy: value),
-    );
-  }
-}
-
 class Ipv6Item extends ConsumerWidget {
   const Ipv6Item({super.key});
 
@@ -137,19 +67,6 @@ class Ipv6Item extends ConsumerWidget {
       title: (l) => 'IPv6',
       select: (state) => state.ipv6,
       update: (state, value) => state.copyWith(ipv6: value),
-    );
-  }
-}
-
-class AutoSetSystemDnsItem extends ConsumerWidget {
-  const AutoSetSystemDnsItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return _networkToggle(
-      title: (l) => l.autoSetSystemDns,
-      select: (state) => state.autoSetSystemDns,
-      update: (state, value) => state.copyWith(autoSetSystemDns: value),
     );
   }
 }
@@ -235,22 +152,6 @@ class BypassPrivateRouteItem extends ConsumerWidget {
   }
 }
 
-class BypassDomainItem extends ConsumerWidget {
-  const BypassDomainItem({super.key});
-
-  @override
-  Widget build(BuildContext context, ref) {
-    return ConfigListEditItem(
-      title: (l) => l.bypassDomain,
-      itemMaxLength: TextInputLimits.domain,
-      selector: networkSettingProvider.select((state) => state.bypassDomain),
-      onChanged: _networkWriter(
-        (state, value) => state.copyWith(bypassDomain: value),
-      ),
-    );
-  }
-}
-
 class RouteAddressItem extends ConsumerWidget {
   const RouteAddressItem({super.key});
 
@@ -266,23 +167,6 @@ class RouteAddressItem extends ConsumerWidget {
       onChanged: _tunWriter(
         (state, value) => state.copyWith.tun(routeAddress: value),
       ),
-    );
-  }
-}
-
-class LoopbackItem extends StatelessWidget {
-  const LoopbackItem({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return ListItem(
-      title: Text(context.appLocalizations.loopback),
-      onTap: () {
-        windows?.runas(
-          '"${join(dirname(Platform.resolvedExecutable), "EnableLoopback.exe")}"',
-          '',
-        );
-      },
     );
   }
 }
@@ -454,12 +338,9 @@ List<Widget> outboundItems({required bool isDesktop, required bool isLinux}) {
 
 List<Widget> networkOptionsItems({
   required bool isDesktop,
-  required bool isMacOS,
   required bool isCustomInterfaceName,
 }) {
   return [
-    if (isDesktop) const TUNItem(),
-    if (isMacOS) const AutoSetSystemDnsItem(),
     const TunStackItem(),
     // mihomo's DefaultSocketHook ignores interface-name on Android
     // (core/lib.go installHooks, vendored dialer.go), so these rows only
@@ -476,46 +357,9 @@ class VpnSections extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final appLocalizations = context.appLocalizations;
-    final authenticationEnable = ref.watch(
-      networkSettingProvider.select((state) => state.authentication.enable),
-    );
-    return Column(
-      children: [
-        generateSection(items: const [VPNItem()]),
-        generateSection(
-          title: 'VPN',
-          items: const [
-            VpnSystemProxyItem(),
-            BypassDomainItem(),
-            AllowBypassItem(),
-            Ipv6Item(),
-            DNSHijackingItem(),
-          ],
-          footer: [
-            if (authenticationEnable)
-              appLocalizations.authenticationSystemProxyDesc,
-            appLocalizations.bypassDomainDesc,
-          ].join('\n'),
-        ),
-      ],
-    );
-  }
-}
-
-class SystemProxySection extends StatelessWidget {
-  const SystemProxySection({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final appLocalizations = context.appLocalizations;
     return generateSection(
-      title: appLocalizations.system,
-      items: [
-        const SystemProxyItem(),
-        const BypassDomainItem(),
-        if (system.isWindows) const LoopbackItem(),
-      ],
+      title: 'VPN',
+      items: const [Ipv6Item(), DNSHijackingItem()],
     );
   }
 }
@@ -535,10 +379,8 @@ class NetworkOptionsSection extends ConsumerWidget {
       title: appLocalizations.options,
       items: networkOptionsItems(
         isDesktop: system.isDesktop,
-        isMacOS: system.isMacOS,
         isCustomInterfaceName: isCustomInterfaceName,
       ),
-      footer: system.isDesktop ? appLocalizations.tunDesc : null,
     );
   }
 }
@@ -549,13 +391,12 @@ class NetworkListView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 16).copyWith(
+      padding: context.listInsets.page().copyWith(
         top: context.sectionsTopPadding,
         bottom: 16 + context.bottomInset,
       ),
       children: [
         if (system.isAndroid) const VpnSections(),
-        if (system.isDesktop) const SystemProxySection(),
         const NetworkOptionsSection(),
         TunSection(
           isDesktop: system.isDesktop,

@@ -8,7 +8,7 @@ import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/config.dart';
-import 'package:fl_clash/l10n/l10n.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Locale;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart';
@@ -17,12 +17,8 @@ import 'package:riverpod/riverpod.dart';
 import '../helpers/app_paths.dart';
 import '../helpers/preferences.dart';
 
-Profile _profile(int id, String label) => Profile(
-  id: id,
-  label: label,
-  autoUpdateDuration: Duration.zero,
-  extendType: ExtendType.standard,
-);
+Profile _profile(int id, String label) =>
+    Profile(id: id, label: label, autoUpdateDuration: Duration.zero);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -32,7 +28,7 @@ void main() {
 
   setUpAll(() async {
     await mockPreferences({'version': 1});
-    await AppLocalizations.load(const Locale('en'));
+    loadAppLocalizations(const Locale('en'));
     home = Directory.systemTemp.createTempSync('flclash-backup-action-');
     await useAppPaths(home);
   });
@@ -386,6 +382,38 @@ void main() {
       expect(target.read(patchClashConfigProvider).mixedPort, 7899);
     });
 
+    test(
+      'a backup holding a mixed port of 0 restores the default and says so',
+      () async {
+        final configMap = configMapOf(buildContainer());
+        (configMap['patchClashConfig']! as Map<String, Object?>)['mixed-port'] =
+            0;
+        final banners = <String>[];
+        final print = debugPrint;
+        debugPrint = (message, {wrapWidth}) => banners.add(message ?? '');
+        addTearDown(() => debugPrint = print);
+        final target = buildContainer();
+        target
+            .read(patchClashConfigProvider.notifier)
+            .update((state) => state.copyWith(mixedPort: 7899));
+
+        await actionOf(
+          target,
+        ).applyRestore(MigrationData(configMap: configMap), RestoreOption.all);
+
+        expect(
+          target.read(patchClashConfigProvider).mixedPort,
+          defaultMixedPort,
+        );
+        expect(
+          banners,
+          contains(
+            '[APP] banner: The mixed port cannot be 0, so it was set back to 7890',
+          ),
+        );
+      },
+    );
+
     test('keeps the bound WebDAV account when the backup has none', () async {
       final configMap = configMapOf(buildContainer());
       const dav = DAVProps(uri: 'https://dav.example', user: 'me');
@@ -475,6 +503,41 @@ void main() {
       expect(container.read(currentProfileIdProvider), before);
       expect(await testDatabase.profilesDao.query().get(), hasLength(1));
     });
+
+    test(
+      'normalizes GhostHop invariants when restoring a dirty backup',
+      () async {
+        final configMap = configMapOf(buildContainer());
+        (configMap['patchClashConfig']! as Map<String, Object?>)['mode'] =
+            Mode.global.name;
+        ((configMap['patchClashConfig']! as Map<String, Object?>)['tun']!
+                as Map<String, Object?>)['enable'] =
+            false;
+        (configMap['networkProps']! as Map<String, Object?>)['systemProxy'] =
+            true;
+        (configMap['networkProps']! as Map<String, Object?>)['pacMode'] = true;
+        (configMap['vpnProps']! as Map<String, Object?>)['enable'] = false;
+        (configMap['vpnProps']! as Map<String, Object?>)['systemProxy'] = true;
+        (configMap['vpnProps']! as Map<String, Object?>)['dnsHijacking'] =
+            false;
+
+        final target = buildContainer();
+        await actionOf(
+          target,
+        ).applyRestore(MigrationData(configMap: configMap), RestoreOption.all);
+
+        expect(target.read(patchClashConfigProvider).mode, Mode.rule);
+        expect(
+          target.read(patchClashConfigProvider).tun.enable,
+          system.isDesktop,
+        );
+        expect(target.read(networkSettingProvider).systemProxy, isFalse);
+        expect(target.read(networkSettingProvider).pacMode, isFalse);
+        expect(target.read(vpnSettingProvider).enable, isTrue);
+        expect(target.read(vpnSettingProvider).systemProxy, isFalse);
+        expect(target.read(vpnSettingProvider).dnsHijacking, isFalse);
+      },
+    );
   });
 
   group('a config with unreadable values', () {

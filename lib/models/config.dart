@@ -19,11 +19,38 @@ const defaultBypassDomain = [
   '172.17.*',
   '172.18.*',
   '172.19.*',
-  '172.2*',
+  '172.20.*',
+  '172.21.*',
+  '172.22.*',
+  '172.23.*',
+  '172.24.*',
+  '172.25.*',
+  '172.26.*',
+  '172.27.*',
+  '172.28.*',
+  '172.29.*',
   '172.30.*',
   '172.31.*',
   '192.168.*',
 ];
+
+/// WinINet's entry for every host without a dot; the other platforms leave it
+/// out when they write the list.
+const windowsLocalBypass = '<local>';
+
+/// The field default keeps the shared list because it must be const.
+final List<String> platformDefaultBypassDomain = system.isWindows
+    ? const [...defaultBypassDomain, windowsLocalBypass]
+    : defaultBypassDomain;
+
+/// `%mixed-port%` is replaced with the mixed port when the script is served.
+const defaultPacScript = '''function FindProxyForURL(url, host) {
+  if (isPlainHostName(host)) {
+    return "DIRECT";
+  }
+  return "PROXY 127.0.0.1:%mixed-port%; SOCKS5 127.0.0.1:%mixed-port%; DIRECT";
+}
+''';
 
 const defaultUserAgents = ['clash-verge/v2.4.2', 'ClashforWindows/0.19.23'];
 
@@ -102,6 +129,15 @@ HotKeyAction _defaultHotKeyAction(HotAction action, PhysicalKeyboardKey key) {
   );
 }
 
+const retiredHotActions = {
+  HotAction.mode,
+  HotAction.ruleMode,
+  HotAction.globalMode,
+  HotAction.directMode,
+  HotAction.proxy,
+  HotAction.tun,
+};
+
 // Windows reports AltGr as Ctrl+Alt, and every letter is an AltGr character
 // on some layout (@ on German Q, ś on Polish S), so a default there would fire
 // while the user types.
@@ -110,17 +146,12 @@ final List<HotKeyAction> defaultHotKeyActions = system.isWindows
     : [
         _defaultHotKeyAction(HotAction.view, PhysicalKeyboardKey.keyV),
         _defaultHotKeyAction(HotAction.start, PhysicalKeyboardKey.keyS),
-        _defaultHotKeyAction(HotAction.mode, PhysicalKeyboardKey.keyM),
-        _defaultHotKeyAction(HotAction.proxy, PhysicalKeyboardKey.keyP),
         _defaultHotKeyAction(HotAction.delayTest, PhysicalKeyboardKey.keyD),
       ];
 
 const List<DashboardWidget> defaultDashboardWidgets = [
   DashboardWidget.currentOutbound,
   DashboardWidget.networkSpeed,
-  DashboardWidget.outboundMode,
-  DashboardWidget.vpnButton,
-  DashboardWidget.networkTakeover,
   DashboardWidget.intranetIp,
   DashboardWidget.serviceStatus,
   DashboardWidget.profiles,
@@ -128,13 +159,12 @@ const List<DashboardWidget> defaultDashboardWidgets = [
   DashboardWidget.connectionStats,
 ];
 
-/// A phone starts without the VPN switch and the diagnostic cards, which stay
-/// addable. The field default keeps the shared list because it must be const.
+/// A phone starts without the diagnostic cards, which stay addable. The field
+/// default keeps the shared list because it must be const.
 final List<DashboardWidget> platformDefaultDashboardWidgets = system.isAndroid
     ? const [
         DashboardWidget.currentOutbound,
         DashboardWidget.networkSpeed,
-        DashboardWidget.outboundMode,
         DashboardWidget.profiles,
         DashboardWidget.proxyGroups,
       ]
@@ -154,9 +184,6 @@ const _legacyDefaultDashboardWidgets = {
 /// as did the outbound IP, whose card became the intranet one.
 const _legacyDashboardWidgets = {
   'networkDetection': DashboardWidget.intranetIp,
-  'outboundModeV2': DashboardWidget.outboundMode,
-  'systemProxyButton': DashboardWidget.networkTakeover,
-  'tunButton': DashboardWidget.networkTakeover,
   'connections': DashboardWidget.connectionStats,
   'requests': DashboardWidget.connectionStats,
   'dnsQueries': DashboardWidget.connectionStats,
@@ -167,6 +194,12 @@ const _retiredDashboardWidgets = {
   'runTime',
   'overrideDnsButton',
   'overrideNtpButton',
+  'outboundMode',
+  'outboundModeV2',
+  'vpnButton',
+  'networkTakeover',
+  'systemProxyButton',
+  'tunButton',
 };
 
 /// The current outbound card cannot be removed: a list without it predates it.
@@ -186,7 +219,7 @@ List<DashboardWidget> dashboardWidgetsFromJson(
   }
   final names = {
     for (final name in dashboardWidgets)
-      name == 'outboundModeV2' ? DashboardWidget.outboundMode.name : name,
+      name == 'outboundModeV2' ? 'outboundMode' : name,
   };
   if (names.length == _legacyDefaultDashboardWidgets.length &&
       names.containsAll(_legacyDefaultDashboardWidgets)) {
@@ -254,17 +287,17 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default(false) bool autoRun,
     @Default(false) bool openLogs,
     @Default(true) bool closeConnections,
-    @Default(RequestFeed.live) RequestFeed requestFeed,
     @Default(defaultDelayTestTimeout) int delayTestTimeout,
     @Default(TabAnimation.fade)
     @JsonKey(readValue: _readTabAnimation)
     TabAnimation tabAnimation,
     @Default(true) bool floatingNavigationBar,
     @Default(true) bool autoCheckUpdate,
+    @Default(UpdateChannel.stable) UpdateChannel updateChannel,
     @Default(true)
     @JsonKey(readValue: _readSidebarExpanded)
     bool sidebarExpanded,
-    @Default(0) int acceptedDisclaimerVersion,
+    @Default(disclaimerVersion) int acceptedDisclaimerVersion,
     @Default(true) bool minimizeOnExit,
     @Default(false) bool hidden,
     @Default(false) bool developerMode,
@@ -282,7 +315,6 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default([]) List<String> serviceOrder,
     @Default([]) List<String> disabledServices,
     @Default({}) Map<String, Map<String, double>> tableColumnWidths,
-    @Default({}) Map<String, String> recordGroupings,
   }) = _AppSettingProps;
 
   factory AppSettingProps.fromJson(Map<String, Object?> json) =>
@@ -361,7 +393,7 @@ abstract class VpnProps with _$VpnProps {
     @Default(true) bool enable,
     @Default(false) bool systemProxy,
     @Default(false) bool ipv6,
-    @Default(true) bool allowBypass,
+    @Default(false) bool allowBypass,
     @Default(true) bool dnsHijacking,
     @Default(defaultAccessControlProps) AccessControlProps accessControlProps,
   }) = _VpnProps;
@@ -410,13 +442,33 @@ List<String> resolveLocalProxyCredentials({
   return const [];
 }
 
+/// Resolves the `mixed-port` handed to the Core.
+///
+/// On Android TUN mode (`!safeMode && !allowLan && !vpnSystemProxy`), returns
+/// `0` so the Core binds zero listening TCP/UDP ports on loopback while
+/// Flutter reaches it over `<homeDir>/p.sock`. Stored `mixedPort` stays intact
+/// for Desktop and LAN sharing.
+int resolveEffectiveMixedPort({
+  required int mixedPort,
+  required bool isAndroid,
+  required bool safeMode,
+  required bool allowLan,
+  required bool vpnSystemProxy,
+}) {
+  if (isAndroid && !safeMode && !allowLan && !vpnSystemProxy) {
+    return 0;
+  }
+  return mixedPort;
+}
+
 @freezed
 abstract class NetworkProps with _$NetworkProps {
   const factory NetworkProps({
-    @Default(true) bool systemProxy,
+    @Default(false) bool systemProxy,
     @Default(defaultBypassDomain) List<String> bypassDomain,
+    @Default(false) bool pacMode,
+    @Default(defaultPacScript) String pacScript,
     @Default(true) bool bypassPrivateRoute,
-    @Default(true) bool autoSetSystemDns,
     @Default(false) bool appendSystemDns,
     @Default(defaultAuthenticationProps) AuthenticationProps authentication,
   }) = _NetworkProps;
@@ -554,25 +606,66 @@ abstract class Config with _$Config {
       decodeSalvaging('config', json, Config.strictFromJson);
 
   factory Config.strictFromJson(Map<String, Object?> json) =>
-      _withLegacyOverrideDns(
-        _$ConfigFromJson(_withLegacyTestUrl(_withLegacyRouteMode(json))),
-        json,
+      normalizeGhostHopConfig(
+        _withLegacyOverrideDns(
+          _$ConfigFromJson(_withLegacyTestUrl(_withLegacyRouteMode(json))),
+          json,
+        ),
       );
 
   factory Config.realFromJson(Map<String, Object?>? json) {
     if (json == null) {
-      return Config(
-        themeProps: defaultThemeProps,
-        patchClashConfig: defaultPlatformClashConfig,
-        hotKeyActions: defaultHotKeyActions,
-        vpnProps: platformDefaultVpnProps,
-        appSettingProps: AppSettingProps(
-          dashboardWidgets: platformDefaultDashboardWidgets,
+      return normalizeGhostHopConfig(
+        Config(
+          themeProps: defaultThemeProps,
+          patchClashConfig: defaultPlatformClashConfig,
+          hotKeyActions: defaultHotKeyActions,
+          vpnProps: platformDefaultVpnProps,
+          appSettingProps: AppSettingProps(
+            dashboardWidgets: platformDefaultDashboardWidgets,
+          ),
+          networkProps: NetworkProps(bypassDomain: platformDefaultBypassDomain),
         ),
       );
     }
     return Config.fromJson(json);
   }
+}
+
+/// Enforces GhostHop UX invariants at every config ingress (JSON decode,
+/// migration, and backup restore): outbound mode locked to [Mode.rule],
+/// Desktop TUN always on (`false` on Android to prevent `authorizeCore` errors),
+/// Android VPN always on with `allowBypass` locked off (`isSecure == true`),
+/// System Proxy & PAC always off, disclaimer pre-accepted, and retired hotkey
+/// bindings stripped.
+Config normalizeGhostHopConfig(Config config, {bool? isDesktop}) {
+  final desktop = isDesktop ?? system.isDesktop;
+  final filteredHotKeys = [
+    for (final action in config.hotKeyActions)
+      if (!retiredHotActions.contains(action.action)) action,
+  ];
+  return config.copyWith(
+    patchClashConfig: config.patchClashConfig.copyWith(
+      mode: Mode.rule,
+      tun: config.patchClashConfig.tun.copyWith(enable: desktop),
+    ),
+    vpnProps: config.vpnProps.copyWith(
+      enable: true,
+      systemProxy: false,
+      allowBypass: false,
+    ),
+    networkProps: config.networkProps.copyWith(
+      systemProxy: false,
+      pacMode: false,
+    ),
+    appSettingProps: config.appSettingProps.copyWith(
+      acceptedDisclaimerVersion:
+          config.appSettingProps.acceptedDisclaimerVersion < disclaimerVersion
+          ? disclaimerVersion
+          : config.appSettingProps.acceptedDisclaimerVersion,
+    ),
+    hotKeyActions: filteredHotKeys,
+  );
 }
 
 const _legacyOverrideDnsKey = 'overrideDns';

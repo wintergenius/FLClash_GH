@@ -21,7 +21,9 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
-  FLUTTER_VERSION: '3.47.6'
+  IS_STABLE: ${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+  BRANCH_CACHE: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  FLUTTER_VERSION: '3.50.1'
   GO_VERSION: '1.27.1'
   NDK_VERSION: r28c
 
@@ -40,7 +42,10 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: core/go.sum
+          cache: ${{ env.BRANCH_CACHE }}
+          cache-dependency-path: |
+            core/go.sum
+            plugins/setup/setup_hooks/lib/src/go_builder.dart
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
@@ -50,6 +55,7 @@ jobs:
             services/helper
             plugins/rust_api/rust
           cache-directories: .dart_tool/hooks_runner
+          save-if: ${{ env.BRANCH_CACHE }}
 
       - name: Enable git long paths
         run: git config --global core.longpaths true
@@ -59,13 +65,15 @@ jobs:
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+          cache: ${{ env.BRANCH_CACHE }}
 
       - name: Get Flutter dependencies
         run: |
           flutter --version
           flutter pub get
 
+      # The core embeds this bundle and FlClashHttpOverrides.trustCoreRoots loads it for Dart.
+      # Pinned by hash, so a new bundle from https://curl.se/docs/caextract.html is a reviewed bump.
       - name: Fetch CA certificates
         shell: bash
         env:
@@ -76,8 +84,20 @@ jobs:
           curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
           echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
+      # `dart tool/package.dart` (not `dart run`) avoids invoking runner build hooks
+      # before Flutter compiles the target bundle itself.
       - name: Build installer and portable zip
-        run: dart setup.dart windows --env stable -v
+        shell: bash
+        run: |
+          env_args=()
+          if [[ "${IS_STABLE:-}" == "true" ]]; then
+            env_args=(--env stable)
+          fi
+          tag_args=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag_args=(--tag "$GITHUB_REF_NAME")
+          fi
+          dart tool/package.dart windows "${env_args[@]}" "${tag_args[@]}" --out dist -v
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -100,7 +120,10 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: core/go.sum
+          cache: ${{ env.BRANCH_CACHE }}
+          cache-dependency-path: |
+            core/go.sum
+            android/core/build.gradle.kts
 
       - name: Setup NDK
         uses: nttld/setup-ndk@v1
@@ -127,13 +150,14 @@ jobs:
             services/helper
             plugins/rust_api/rust
           cache-directories: .dart_tool/hooks_runner
+          save-if: ${{ env.BRANCH_CACHE }}
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+          cache: ${{ env.BRANCH_CACHE }}
 
       - name: Get Flutter dependencies
         run: |
@@ -169,16 +193,33 @@ jobs:
           echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
       - name: Build APKs (split per ABI)
+        shell: bash
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: dart setup.dart android --env stable -v
+        run: |
+          env_args=()
+          if [[ "${IS_STABLE:-}" == "true" ]]; then
+            env_args=(--env stable)
+          fi
+          tag_args=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag_args=(--tag "$GITHUB_REF_NAME")
+          fi
+          dart tool/package.dart android "${env_args[@]}" "${tag_args[@]}" --out dist -v
 
       # A debug-signed APK carries the `.dev` application id and cannot update
       # the fork on users' phones; refuse to publish it.
       - name: Verify APK signature
+        shell: bash
         run: |
+          shopt -s nullglob
+          apks=(dist/*.apk)
+          if [[ ${#apks[@]} -eq 0 ]]; then
+            echo "::error::No APKs produced in dist/"
+            exit 1
+          fi
           apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
-          for apk in dist/*.apk; do
+          for apk in "${apks[@]}"; do
             certs="$("$apksigner" verify --print-certs "$apk")"
             echo "$apk"; echo "$certs" | grep -E "certificate DN|SHA-256 digest"
             if echo "$certs" | grep -q "CN=Android Debug"; then
@@ -205,22 +246,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: true
           fetch-depth: 0
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          path: ./dist/
+          path: ./artifacts/
           pattern: artifact-*
-          merge-multiple: true
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+          cache: ${{ env.BRANCH_CACHE }}
 
       - name: Install dependencies
         run: flutter pub get
@@ -229,23 +269,45 @@ jobs:
         run: |
           yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.rust_api.build_assets = false' pubspec.yaml
 
+      - name: Merge build manifests
+        run: dart run tool/package.dart merge ./artifacts/artifact-windows-amd64 ./artifacts/artifact-android --out ./dist
+
+      - name: Check release contract
+        run: dart run tool/package.dart check ./dist
+
+      # Compatibility bridge for already-shipped v1.0.5/v1.0.6 in-app updaters,
+      # which fetch legacy `SHA256SUMS` and `android-{arm64-v8a,armeabi-v7a,x86_64}.apk`.
+      # v1.0.7+ clients fetch canonical `FlClashGH-<ver>-SHA256SUMS` and `android-{arm64,armv7,amd64}.apk`.
+      - name: Add v1.0.5/v1.0.6 updater compatibility aliases and legacy SHA256SUMS
+        shell: bash
+        run: |
+          version=$(jq -r '.artifacts[0].version' ./dist/manifest.json)
+          cp "./dist/FlClashGH-${version}-android-arm64.apk" "./dist/FlClashGH-${version}-android-arm64-v8a.apk"
+          cp "./dist/FlClashGH-${version}-android-armv7.apk" "./dist/FlClashGH-${version}-android-armeabi-v7a.apk"
+          cp "./dist/FlClashGH-${version}-android-amd64.apk" "./dist/FlClashGH-${version}-android-x86_64.apk"
+          (cd ./dist && sha256sum FlClashGH-*.apk FlClashGH-*.exe FlClashGH-*.zip > SHA256SUMS)
+
       # The JSON block in the notes is what the in-app update dialog renders.
       - name: Generate release notes
+        shell: bash
         env:
+          IS_STABLE: ${{ env.IS_STABLE }}
           TAG: ${{ github.ref_name }}
         run: |
-          dart run tool/changelog.dart render release --tag "$TAG" --out release.md
-          version=$(echo "$TAG" | sed 's/^v//')
-          sed "s|VERSION|$version|g" ./.github/release_template.md >> release.md
-
-      - name: Generate SHA256SUMS
-        run: |
-          cd ./dist
-          sha256sum ./* > SHA256SUMS
+          target=()
+          if [[ "$IS_STABLE" == 'true' ]]; then
+            target=(--tag "$TAG")
+          else
+            dart run tool/changelog.dart build --unreleased
+          fi
+          dart run tool/changelog.dart render release "${target[@]}" --out release.md
+          version=$(jq -r '.artifacts[0].version' ./dist/manifest.json)
+          sed -e "s|TAG|$TAG|g" -e "s|VERSION|$version|g" ./.github/release_template.md >> release.md
 
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           files: ./dist/*
           body_path: ./release.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ env.IS_STABLE != 'true' }}
+          make_latest: ${{ env.IS_STABLE == 'true' }}

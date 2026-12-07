@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prism_ui/banner.dart';
 import 'package:prism_ui/prism_ui.dart';
+import '../helpers/preferences.dart';
 import '../helpers/test_app.dart';
 
 class _RestartRecordingSetupAction extends SetupAction {
@@ -21,6 +22,16 @@ class _RestartRecordingSetupAction extends SetupAction {
   Future<void> restartVpn() async {
     restarts++;
   }
+}
+
+class _FakeRussianPackagesSystemAction extends SystemAction {
+  List<String> detectedPackages = const [];
+
+  @override
+  Future<List<String>> getRussianPackageNames() async => detectedPackages;
+
+  @override
+  Future<void> savePreferences() async {}
 }
 
 void main() {
@@ -108,20 +119,21 @@ void main() {
     await drainTimers(tester);
   });
 
-  testWidgets('a mixed port change asks for a restart under a system proxy', (
-    tester,
-  ) async {
-    await pumpVpnManager(tester);
-    startService();
+  testWidgets(
+    'a mixed port change does not ask for a VPN restart with system proxy locked off',
+    (tester) async {
+      await pumpVpnManager(tester);
+      startService();
 
-    container
-        .read(patchClashConfigProvider.notifier)
-        .update((state) => state.copyWith(mixedPort: state.mixedPort + 1));
-    await settle(tester);
+      container
+          .read(patchClashConfigProvider.notifier)
+          .update((state) => state.copyWith(mixedPort: state.mixedPort + 1));
+      await settle(tester);
 
-    expect(tip(), findsOneWidget);
-    await drainTimers(tester);
-  });
+      expect(tip(), findsNothing);
+      await drainTimers(tester);
+    },
+  );
 
   testWidgets('a route change asks once its routes are computed', (
     tester,
@@ -214,4 +226,112 @@ void main() {
     expect(tip(), findsOneWidget);
     await drainTimers(tester);
   });
+
+  testWidgets(
+    'syncAutoRejectedRussianPackages reconciles runningVpnOptions only when reconcileRunning is true so MIUI grant / unrefreshed syncs still show the restart banner (RT3 P1-1)',
+    (tester) async {
+      await mockPreferences();
+      final systemAction = _FakeRussianPackagesSystemAction()
+        ..detectedPackages = const ['ru.newbank.app'];
+      final scoped = ProviderContainer(
+        overrides: [
+          androidPlatformProvider.overrideWithValue(true),
+          setupActionProvider.overrideWith(() => setupAction),
+          systemActionProvider.overrideWith(() => systemAction),
+          networkSettingProvider.overrideWithBuild(
+            (_, _) => const NetworkProps(bypassPrivateRoute: false),
+          ),
+        ],
+      );
+      addTearDown(scoped.dispose);
+      globalState.container = scoped;
+
+      scoped.read(vpnSettingProvider.notifier).value = const VpnProps(
+        accessControlProps: AccessControlProps(
+          enable: true,
+          mode: AccessControlMode.rejectSelected,
+          rejectList: ['ru.sberbankmobile'],
+          autoRejectRussian: true,
+        ),
+      );
+      await scoped.read(vpnOptionsProvider.future);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: scoped,
+          child: HostApp(
+            navigatorKey: globalState.navigatorKey,
+            builder: (_, child) {
+              return BannerHost(
+                stacked: false,
+                topInset: 0,
+                child: VpnManager(child: child!),
+              );
+            },
+            home: const SizedBox(),
+          ),
+        ),
+      );
+      await tester.pump();
+      scoped.read(runningVpnOptionsProvider.notifier).value = scoped
+          .read(vpnOptionsProvider)
+          .requireValue;
+
+      // 1. Native onVpnRefreshed sync (reconcileRunning: true) -> NO restart banner.
+      await scoped
+          .read(systemActionProvider.notifier)
+          .syncAutoRejectedRussianPackages(reconcileRunning: true);
+      await scoped.read(vpnOptionsProvider.future);
+      await settle(tester);
+
+      expect(
+        scoped.read(vpnSettingProvider).accessControlProps.rejectList,
+        const ['ru.newbank.app', 'ru.sberbankmobile'],
+      );
+      expect(
+        scoped.read(runningVpnOptionsProvider)?.accessControlProps.rejectList,
+        const ['ru.newbank.app', 'ru.sberbankmobile'],
+      );
+      expect(tip(), findsNothing);
+
+      // 2. AccessView MIUI permission grant / unrefreshed sync (reconcileRunning: false)
+      // discovers `ru.miui.bank` without refreshing tun0 -> MUST show the restart banner!
+      systemAction.detectedPackages = const ['ru.newbank.app', 'ru.miui.bank'];
+      await scoped
+          .read(systemActionProvider.notifier)
+          .syncAutoRejectedRussianPackages();
+      await scoped.read(vpnOptionsProvider.future);
+      await settle(tester);
+
+      expect(
+        scoped.read(vpnSettingProvider).accessControlProps.rejectList,
+        const ['ru.miui.bank', 'ru.newbank.app', 'ru.sberbankmobile'],
+      );
+      expect(
+        scoped.read(runningVpnOptionsProvider)?.accessControlProps.rejectList,
+        const ['ru.newbank.app', 'ru.sberbankmobile'],
+      );
+      expect(tip(), findsOneWidget);
+      await outlastTip(tester);
+
+      // 3. Subsequent native onVpnRefreshed (reconcileRunning: true) catches up runningVpnOptions.
+      await scoped
+          .read(systemActionProvider.notifier)
+          .syncAutoRejectedRussianPackages(reconcileRunning: true);
+      expect(
+        scoped.read(runningVpnOptionsProvider)?.accessControlProps.rejectList,
+        const ['ru.miui.bank', 'ru.newbank.app', 'ru.sberbankmobile'],
+      );
+
+      // 4. A genuine user edit afterwards MUST still trigger the yellow banner.
+      scoped
+          .read(vpnSettingProvider.notifier)
+          .update((state) => state.copyWith(ipv6: !state.ipv6));
+      await scoped.read(vpnOptionsProvider.future);
+      await settle(tester);
+
+      expect(tip(), findsOneWidget);
+      await drainTimers(tester);
+    },
+  );
 }

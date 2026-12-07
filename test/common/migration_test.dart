@@ -308,12 +308,12 @@ void main() {
       });
 
       test(
-        'turns off Android VPN systemProxy and strips legacy Chinese bypass domains, once',
+        'strips legacy Chinese bypass domains and enforces GhostHop VPN/network defaults',
         () async {
           Future<Config> upgrade(int from) async {
             final configMap = _createConfigMap();
             configMap['vpnProps'] = <String, Object?>{
-              'enable': true,
+              'enable': false,
               'systemProxy': true,
               'ipv6': false,
               'allowBypass': true,
@@ -321,6 +321,7 @@ void main() {
             };
             configMap['networkProps'] = <String, Object?>{
               'systemProxy': true,
+              'pacMode': true,
               'bypassDomain': [
                 '*zhihu.com',
                 '*zhimg.com',
@@ -340,17 +341,30 @@ void main() {
           }
 
           final upgraded = await upgrade(4);
+          expect(upgraded.vpnProps.enable, isTrue);
           expect(upgraded.vpnProps.systemProxy, isFalse);
+          expect(upgraded.vpnProps.allowBypass, isFalse);
           expect(upgraded.vpnProps.dnsHijacking, isTrue);
-          expect(upgraded.networkProps.systemProxy, isTrue);
+          expect(upgraded.networkProps.systemProxy, isFalse);
+          expect(upgraded.networkProps.pacMode, isFalse);
           expect(upgraded.networkProps.bypassDomain, [
             'localhost',
             '*.corp.example',
           ]);
 
+          // Step 5 itself does not strip Chinese domains or reset dnsHijacking
+          // again once upgradeVersion >= 5, while normalizeGhostHopConfig still
+          // locks VPN/network invariants.
           final keptAfterUpgrade = await upgrade(5);
-          expect(keptAfterUpgrade.vpnProps.systemProxy, isTrue);
+          expect(keptAfterUpgrade.vpnProps.enable, isTrue);
+          expect(keptAfterUpgrade.vpnProps.systemProxy, isFalse);
+          expect(keptAfterUpgrade.vpnProps.allowBypass, isFalse);
           expect(keptAfterUpgrade.vpnProps.dnsHijacking, isFalse);
+          expect(keptAfterUpgrade.networkProps.systemProxy, isFalse);
+          expect(
+            keptAfterUpgrade.networkProps.bypassDomain,
+            contains('*zhihu.com'),
+          );
         },
       );
 
@@ -406,12 +420,11 @@ void main() {
           expect(androidAccess.enable, isTrue);
           expect(androidAccess.mode, AccessControlMode.rejectSelected);
           expect(androidAccess.autoRejectRussian, isTrue);
-          expect(
-            androidAccess.rejectList,
-            defaultAndroidRussianRejectPackages,
-          );
+          expect(androidAccess.rejectList, defaultAndroidRussianRejectPackages);
+          expect(androidUpgraded.patchClashConfig.tun.enable, isFalse);
 
-          // Desktop upgrade from upgradeVersion 5 stays untouched:
+          // Desktop upgrade from upgradeVersion 5 stays untouched for split-tunnel
+          // and enforces desktop TUN enabled:
           final desktopStore = _FakeMigrationStore(
             configMap: _createConfigMap(),
             version: Migration.currentVersion,
@@ -422,7 +435,11 @@ void main() {
             isAndroid: false,
           ).run();
           expect(desktopUpgraded.vpnProps.accessControlProps.enable, isFalse);
-          expect(desktopUpgraded.vpnProps.accessControlProps.rejectList, isEmpty);
+          expect(
+            desktopUpgraded.vpnProps.accessControlProps.rejectList,
+            isEmpty,
+          );
+          expect(desktopUpgraded.patchClashConfig.tun.enable, isTrue);
 
           // Android user who already configured custom split tunneling keeps their setup:
           final customMap = _createConfigMap();
@@ -454,6 +471,134 @@ void main() {
           ]);
         },
       );
+
+      test(
+        'v7 replaces former default hosts, migrates legacy MTU 1360/9000 to 1280, and normalizes UX invariants',
+        () async {
+          Future<Config> upgrade(
+            int from, {
+            int mtu = 1360,
+            bool isAndroid = false,
+          }) async {
+            final configMap = _createConfigMap()
+              ..['vpnProps'] = {
+                'enable': true,
+                'systemProxy': true,
+                'allowBypass': true,
+              }
+              ..['networkProps'] = {
+                'systemProxy': true,
+                'pacMode': true,
+                'bypassDomain': ['localhost', '172.19.*', '172.2*', '172.30.*'],
+              }
+              ..['patchClashConfig'] = {
+                'mode': 'global',
+                'tun': {'enable': isAndroid, 'mtu': mtu},
+                'dns': {
+                  'fake-ip-filter': [
+                    'dns.msftnsci.com',
+                    'www.msftnsci.com',
+                    'www.msftconnecttest.com',
+                    '+.lan',
+                  ],
+                },
+              };
+            final store = _FakeMigrationStore(
+              configMap: configMap,
+              version: Migration.currentVersion,
+              upgradeVersion: from,
+            );
+            return Migration(store: store, isAndroid: isAndroid).run();
+          }
+
+          final fixed = await upgrade(6, mtu: 1360, isAndroid: false);
+          expect(fixed.networkProps.bypassDomain, [
+            'localhost',
+            '172.19.*',
+            for (var i = 0; i < 10; i++) '172.2$i.*',
+            '172.30.*',
+          ]);
+          expect(fixed.patchClashConfig.dns.fakeIpFilter, [
+            'dns.msftncsi.com',
+            'www.msftncsi.com',
+            'www.msftconnecttest.com',
+            '+.lan',
+          ]);
+          expect(fixed.patchClashConfig.tun.mtu, 1280);
+          expect(fixed.patchClashConfig.tun.enable, isTrue);
+          expect(fixed.patchClashConfig.mode, Mode.rule);
+          expect(fixed.networkProps.systemProxy, isFalse);
+          expect(fixed.networkProps.pacMode, isFalse);
+
+          final fixed9000 = await upgrade(6, mtu: 9000, isAndroid: true);
+          expect(fixed9000.patchClashConfig.tun.mtu, 1280);
+          expect(fixed9000.patchClashConfig.tun.enable, isFalse);
+          expect(fixed9000.vpnProps.enable, isTrue);
+          expect(fixed9000.vpnProps.systemProxy, isFalse);
+          expect(fixed9000.vpnProps.allowBypass, isFalse);
+
+          final customMtu = await upgrade(6, mtu: 1420, isAndroid: false);
+          expect(customMtu.patchClashConfig.tun.mtu, 1420);
+          expect(customMtu.vpnProps.allowBypass, isFalse);
+
+          final kept = await upgrade(7, mtu: 1360, isAndroid: false);
+          expect(kept.networkProps.bypassDomain, contains('172.2*'));
+          expect(
+            kept.patchClashConfig.dns.fakeIpFilter,
+            contains('dns.msftnsci.com'),
+          );
+          expect(kept.patchClashConfig.tun.mtu, 1360);
+          // Even dogfood v1.0.7 configs already at upgradeVersion == 7 have
+          // allowBypass hard-locked to false on ingress via normalizeGhostHopConfig.
+          expect(kept.vpnProps.allowBypass, isFalse);
+        },
+      );
+
+      test('replaces each list\'s own former defaults only, keeping the rest '
+          'of it as it was', () async {
+        final configMap = _createConfigMap()
+          ..['networkProps'] = {
+            'bypassDomain': [
+              'dns.msftnsci.com',
+              'localhost',
+              '172.2*',
+              '172.25.*',
+              'localhost',
+            ],
+          }
+          ..['patchClashConfig'] = {
+            'dns': {
+              'fake-ip-filter': [
+                '172.2*',
+                'www.msftnsci.com',
+                '+.lan',
+                '+.lan',
+              ],
+            },
+          };
+        final store = _FakeMigrationStore(
+          configMap: configMap,
+          version: Migration.currentVersion,
+          upgradeVersion: 6,
+        );
+
+        final config = await Migration(store: store).run();
+
+        expect(config.networkProps.bypassDomain, [
+          'dns.msftnsci.com',
+          'localhost',
+          for (var i = 0; i < 10; i++)
+            if (i != 5) '172.2$i.*',
+          '172.25.*',
+          'localhost',
+        ]);
+        expect(config.patchClashConfig.dns.fakeIpFilter, [
+          '172.2*',
+          'www.msftncsi.com',
+          '+.lan',
+          '+.lan',
+        ]);
+      });
 
       test('a new install only records it', () async {
         final store = _FakeMigrationStore(

@@ -25,14 +25,28 @@ class SystemAction extends _$SystemAction {
     return await app?.getRussianPackageNames() ?? [];
   }
 
-  Future<void> syncAutoRejectedRussianPackages() async {
-    if (!system.isAndroid) {
+  Future<void> syncAutoRejectedRussianPackages({
+    bool reconcileRunning = false,
+  }) async {
+    if (!ref.read(androidPlatformProvider)) {
       return;
     }
     final accessControl = ref.read(vpnSettingProvider).accessControlProps;
-    if (!accessControl.enable ||
-        accessControl.mode != AccessControlMode.rejectSelected ||
-        !accessControl.autoRejectRussian) {
+    final initialRunning = reconcileRunning
+        ? ref.read(runningVpnOptionsProvider)
+        : null;
+    final wantSettingsSync =
+        accessControl.enable &&
+        accessControl.mode == AccessControlMode.rejectSelected &&
+        accessControl.autoRejectRussian;
+    final wantRunningSync =
+        initialRunning != null &&
+        initialRunning.enable &&
+        initialRunning.accessControlProps.enable &&
+        initialRunning.accessControlProps.mode ==
+            AccessControlMode.rejectSelected &&
+        initialRunning.accessControlProps.autoRejectRussian;
+    if (!wantSettingsSync && !wantRunningSync) {
       return;
     }
     final detected = await getRussianPackageNames();
@@ -40,27 +54,71 @@ class SystemAction extends _$SystemAction {
       return;
     }
     final latest = ref.read(vpnSettingProvider).accessControlProps;
-    if (!latest.enable ||
-        latest.mode != AccessControlMode.rejectSelected ||
-        !latest.autoRejectRussian) {
+    final canUpdateSettings =
+        latest.enable &&
+        latest.mode == AccessControlMode.rejectSelected &&
+        latest.autoRejectRussian;
+    final additions = canUpdateSettings
+        ? () {
+            final existing = latest.rejectList.toSet();
+            final excluded = latest.autoRejectExcludedList.toSet();
+            return [
+              for (final pkg in detected)
+                if (!existing.contains(pkg) && !excluded.contains(pkg)) pkg,
+            ];
+          }()
+        : const <String>[];
+
+    final running = reconcileRunning
+        ? ref.read(runningVpnOptionsProvider)
+        : null;
+    final canUpdateRunning =
+        running != null &&
+        running.enable &&
+        running.accessControlProps.enable &&
+        running.accessControlProps.mode == AccessControlMode.rejectSelected &&
+        running.accessControlProps.autoRejectRussian;
+    final runningAdditions = canUpdateRunning
+        ? () {
+            final runningReject = running.accessControlProps.rejectList.toSet();
+            final runningExcluded = running
+                .accessControlProps
+                .autoRejectExcludedList
+                .toSet();
+            return [
+              for (final pkg in detected)
+                if (!runningReject.contains(pkg) &&
+                    !runningExcluded.contains(pkg))
+                  pkg,
+            ];
+          }()
+        : const <String>[];
+
+    if (additions.isEmpty && runningAdditions.isEmpty) {
       return;
     }
-    final existing = latest.rejectList.toSet();
-    final excluded = latest.autoRejectExcludedList.toSet();
-    final additions = [
-      for (final pkg in detected)
-        if (!existing.contains(pkg) && !excluded.contains(pkg)) pkg,
-    ];
-    if (additions.isEmpty) {
-      return;
+    if (runningAdditions.isNotEmpty) {
+      final runningMerged = {
+        ...running!.accessControlProps.rejectList,
+        ...runningAdditions,
+      }.toList()..sort();
+      ref.read(runningVpnOptionsProvider.notifier).value = running.copyWith(
+        accessControlProps: running.accessControlProps.copyWith(
+          rejectList: runningMerged,
+        ),
+      );
     }
-    final merged = [...latest.rejectList, ...additions]..sort();
-    ref.read(vpnSettingProvider.notifier).update(
-      (state) => state.copyWith(
-        accessControlProps: latest.copyWith(rejectList: merged),
-      ),
-    );
-    await _savePreferencesSafely();
+    if (additions.isNotEmpty) {
+      final merged = {...latest.rejectList, ...additions}.toList()..sort();
+      ref
+          .read(vpnSettingProvider.notifier)
+          .update(
+            (state) => state.copyWith(
+              accessControlProps: latest.copyWith(rejectList: merged),
+            ),
+          );
+      await _savePreferencesSafely();
+    }
   }
 
   Future<bool> isInstalledAppsPermissionGranted() async {
@@ -99,7 +157,6 @@ class SystemAction extends _$SystemAction {
     await Future.wait([
       ?saveOperation,
       bootGuard.markClosed(),
-      if (systemDnsCoordinator != null) systemDnsCoordinator!.shutdown(),
       ?systemProxyQueue?.close(),
     ]);
   }
@@ -169,15 +226,11 @@ class SystemAction extends _$SystemAction {
   }
 
   void updateTun() {
-    ref
-        .read(patchClashConfigProvider.notifier)
-        .update((state) => state.copyWith.tun(enable: !state.tun.enable));
+    // TUN is always enabled on desktop and managed via VpnService on Android.
   }
 
   void updateSystemProxy() {
-    ref
-        .read(networkSettingProvider.notifier)
-        .update((state) => state.copyWith(systemProxy: !state.systemProxy));
+    // System proxy is always disabled in FlClash GH.
   }
 
   Future<void> copyProxyEnv() async {
@@ -195,16 +248,25 @@ class SystemAction extends _$SystemAction {
         .update((state) => state.copyWith(autoLaunch: !state.autoLaunch));
   }
 
+  /// Logs a tray the platform refuses rather than throwing, as the first
+  /// show at startup has no caller to report to.
   Future<void> updateTray() async {
-    await trayPort?.update(
-      trayState: ref.read(trayStateProvider),
-      traffic: ref.read(
-        trafficsProvider.select(
-          (state) => state.list.safeLast(const Traffic()),
+    try {
+      await trayPort?.update(
+        trayState: ref.read(trayStateProvider),
+        traffic: ref.read(
+          trafficsProvider.select(
+            (state) => state.list.safeLast(const Traffic()),
+          ),
         ),
-      ),
-      read: globalState.container.read,
-    );
+        read: globalState.container.read,
+      );
+    } catch (error) {
+      commonPrint.log(
+        'Tray operation failed: ${compactError(error)}',
+        logLevel: LogLevel.error,
+      );
+    }
   }
 
   Future<void> updateLocalIp() async {

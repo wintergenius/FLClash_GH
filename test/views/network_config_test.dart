@@ -26,42 +26,7 @@ class _ToggleCase {
 }
 
 final _toggleCases = <_ToggleCase>[
-  _ToggleCase(
-    'VPN',
-    const VPNItem(),
-    (c) => c.read(vpnSettingProvider).enable,
-    initial: true,
-  ),
-  _ToggleCase(
-    'TUN',
-    const TUNItem(),
-    (c) => c.read(patchClashConfigProvider).tun.enable,
-    initial: system.isWindows,
-  ),
-  _ToggleCase(
-    'allow bypass',
-    const AllowBypassItem(),
-    (c) => c.read(vpnSettingProvider).allowBypass,
-    initial: true,
-  ),
-  _ToggleCase(
-    'vpn system proxy',
-    const VpnSystemProxyItem(),
-    (c) => c.read(vpnSettingProvider).systemProxy,
-  ),
-  _ToggleCase(
-    'system proxy',
-    const SystemProxyItem(),
-    (c) => c.read(networkSettingProvider).systemProxy,
-    initial: true,
-  ),
   _ToggleCase('ipv6', const Ipv6Item(), (c) => c.read(vpnSettingProvider).ipv6),
-  _ToggleCase(
-    'auto set system dns',
-    const AutoSetSystemDnsItem(),
-    (c) => c.read(networkSettingProvider).autoSetSystemDns,
-    initial: true,
-  ),
   _ToggleCase(
     'dns hijacking',
     const DNSHijackingItem(),
@@ -163,6 +128,41 @@ void main() {
     });
   });
 
+  testWidgets('NetworkListView omits removed TUN and system proxy toggles', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const TestApp(child: HostScaffold(body: NetworkListView())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final l = currentAppLocalizations;
+
+    expect(find.text(l.systemProxy), findsNothing);
+    expect(find.text(l.bypassDomain), findsNothing);
+    expect(find.text(l.pacMode), findsNothing);
+    expect(find.text(l.stackMode), findsOneWidget);
+  });
+
+  testWidgets(
+    'VpnSections hides AllowBypassItem and keeps IPv6 & DNS hijacking (D2=A)',
+    (tester) async {
+      await pumpItem(tester, const VpnSections());
+      final l = currentAppLocalizations;
+
+      expect(find.text(l.allowBypass), findsNothing);
+      expect(find.text('IPv6'), findsOneWidget);
+      expect(find.text(l.dnsHijacking), findsOneWidget);
+    },
+  );
+
   group('network options items', () {
     List<Type> types({
       required bool isDesktop,
@@ -170,7 +170,6 @@ void main() {
     }) {
       return networkOptionsItems(
         isDesktop: isDesktop,
-        isMacOS: false,
         isCustomInterfaceName: isCustomInterfaceName,
       ).map((item) => item.runtimeType).toList();
     }
@@ -269,7 +268,7 @@ void main() {
     ) async {
       await pumpItem(tester, items().first);
       final l = currentAppLocalizations;
-      expect(find.text('1360'), findsOneWidget);
+      expect(find.text('1280'), findsOneWidget);
 
       await tester.tap(find.text('MTU'));
       await tester.pumpAndSettle();
@@ -282,7 +281,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text(l.reset));
       await tester.pumpAndSettle();
-      expect(container.read(patchClashConfigProvider).tun.mtu, 1360);
+      expect(container.read(patchClashConfigProvider).tun.mtu, 1280);
     });
 
     test('keep-alive rows stay off Android and the mark is Linux only', () {

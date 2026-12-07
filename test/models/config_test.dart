@@ -152,14 +152,13 @@ void main() {
       expect(restored.filters, defaultFilters);
     });
 
-    test('a saved outboundModeV2 card folds into outboundMode', () {
+    test('retired outbound mode cards are stripped from saved dashboards', () {
       final restored = AppSettingProps.fromJson({
         'dashboardWidgets': ['networkSpeed', 'outboundModeV2', 'outboundMode'],
       });
       expect(restored.dashboardWidgets, [
         DashboardWidget.currentOutbound,
         DashboardWidget.networkSpeed,
-        DashboardWidget.outboundMode,
       ]);
 
       final alone = AppSettingProps.fromJson({
@@ -167,7 +166,6 @@ void main() {
       });
       expect(alone.dashboardWidgets, [
         DashboardWidget.currentOutbound,
-        DashboardWidget.outboundMode,
         DashboardWidget.networkSpeed,
       ]);
     });
@@ -233,8 +231,8 @@ void main() {
       ]);
     });
 
-    test('a changed old dashboard keeps its cards behind the current '
-        'outbound', () {
+    test('a changed old dashboard keeps its non-retired cards behind the '
+        'current outbound', () {
       final restored = AppSettingProps.fromJson({
         'dashboardWidgets': [
           'profiles',
@@ -243,20 +241,23 @@ void main() {
           'runTime',
           'tunButton',
           'vpnButton',
+          'networkTakeover',
         ],
       });
       expect(restored.dashboardWidgets, [
         DashboardWidget.currentOutbound,
         DashboardWidget.profiles,
         DashboardWidget.connectionStats,
-        DashboardWidget.networkTakeover,
-        DashboardWidget.vpnButton,
       ]);
     });
 
-    test('consent saved before the disclaimer was versioned asks again', () {
+    test('disclaimer defaults to accepted without blocking startup', () {
       final restored = AppSettingProps.fromJson({'disclaimerAccepted': true});
-      expect(restored.acceptedDisclaimerVersion, lessThan(disclaimerVersion));
+      expect(restored.acceptedDisclaimerVersion, disclaimerVersion);
+      expect(
+        const AppSettingProps().acceptedDisclaimerVersion,
+        disclaimerVersion,
+      );
     });
 
     test('every dashboard widget survives round-trip', () {
@@ -393,7 +394,7 @@ void main() {
       expect(props.enable, true);
       expect(props.systemProxy, false);
       expect(props.ipv6, false);
-      expect(props.allowBypass, true);
+      expect(props.allowBypass, false);
       expect(props.dnsHijacking, true);
       expect(props.accessControlProps.enable, false);
     });
@@ -424,12 +425,31 @@ void main() {
   group('NetworkProps JSON round-trip', () {
     test('default values', () {
       const props = NetworkProps();
-      expect(props.systemProxy, true);
+      expect(props.systemProxy, false);
+      expect(props.pacMode, false);
       expect(props.bypassDomain, defaultBypassDomain);
       expect(props.bypassPrivateRoute, true);
-      expect(props.autoSetSystemDns, true);
       expect(props.appendSystemDns, false);
     });
+
+    test(
+      'the default bypass covers 172.16.0.0/12 and no public 172 address',
+      () {
+        bool bypassed(String host) => defaultBypassDomain.any(
+          (pattern) => RegExp(
+            '^${RegExp.escape(pattern).replaceAll(r'\*', '.*')}\$',
+          ).hasMatch(host),
+        );
+
+        for (var octet = 0; octet < 256; octet++) {
+          expect(
+            bypassed('172.$octet.1.1'),
+            octet >= 16 && octet < 32,
+            reason: '172.$octet.1.1',
+          );
+        }
+      },
+    );
 
     test('round-trip with custom values', () {
       const props = NetworkProps(
@@ -588,7 +608,39 @@ void main() {
       expect(config.geodataLoader, GeodataLoader.memconservative);
       expect(config.interfaceNameMode, InterfaceNameMode.clear);
       expect(config.interfaceName, '');
+      expect(config.geoAutoUpdate, isTrue);
+      expect(config.geoUpdateInterval, 24);
     });
+
+    test(
+      'missing geo auto-update uses the default and saved false stays off',
+      () {
+        expect(PatchClashConfig.fromJson({}).geoAutoUpdate, isTrue);
+        expect(PatchClashConfig.safeFormJson(null).geoAutoUpdate, isTrue);
+        final saved = PatchClashConfig.fromJson({'geo-auto-update': false});
+        expect(saved.geoAutoUpdate, isFalse);
+        expect(
+          roundTrip(saved.toJson, PatchClashConfig.fromJson).geoAutoUpdate,
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'live update params default geo auto-update on and preserve false',
+      () {
+        final params = const PatchClashConfig().toUpdateParams(
+          authentication: const [],
+          options: const CoreOptions(testUrl: ''),
+        );
+        final json = jsonDecode(jsonEncode(params)) as Map<String, Object?>;
+        expect(json.remove('geo-auto-update'), isTrue);
+        expect(UpdateParams.fromJson(json).geoAutoUpdate, isTrue);
+        expect(UpdateParams.fromJson(json).geoUpdateInterval, 24);
+        json['geo-auto-update'] = false;
+        expect(UpdateParams.fromJson(json).geoAutoUpdate, isFalse);
+      },
+    );
 
     test('custom values survive round-trip', () {
       const config = PatchClashConfig(
@@ -634,6 +686,46 @@ void main() {
       });
 
       expect(restored.interfaceNameMode, InterfaceNameMode.clear);
+    });
+
+    test('find process defaults to strict and a saved off reads as strict', () {
+      expect(const PatchClashConfig().findProcessMode, FindProcessMode.strict);
+      for (final saved in ['off', 'strict']) {
+        final restored = PatchClashConfig.fromJson({
+          'find-process-mode': saved,
+        });
+        expect(restored.findProcessMode, FindProcessMode.strict, reason: saved);
+      }
+      final always = PatchClashConfig.fromJson({'find-process-mode': 'always'});
+      expect(always.findProcessMode, FindProcessMode.always);
+    });
+  });
+
+  group('PatchClashConfig mixed port', () {
+    test('a stored 0 or a part of a port reads as the default', () {
+      for (final stored in <Object>[0, 0.5, -1, 70000, '7890']) {
+        expect(
+          PatchClashConfig.fromJson({'mixed-port': stored}).mixedPort,
+          defaultMixedPort,
+          reason: '$stored',
+        );
+        expect(unusableMixedPort({'mixed-port': stored}), stored);
+      }
+    });
+
+    test('a usable port and the other ports at 0 are kept', () {
+      final config = PatchClashConfig.fromJson({
+        'mixed-port': 7899,
+        'port': 0,
+        'socks-port': 0,
+      });
+
+      expect(config.mixedPort, 7899);
+      expect(config.port, 0);
+      expect(config.socksPort, 0);
+      expect(unusableMixedPort({'mixed-port': 7899}), isNull);
+      expect(unusableMixedPort(const <String, Object?>{}), isNull);
+      expect(unusableMixedPort('not a map'), isNull);
     });
   });
 
@@ -774,7 +866,7 @@ void main() {
         externalController: ExternalControllerStatus.open,
         secret: 'secret',
         unifiedDelay: false,
-        geoAutoUpdate: true,
+        geoAutoUpdate: false,
         geoUpdateInterval: 6,
         geoXUrl: {...defaultGeoXUrl, GeoResource.MMDB: 'https://mmdb.test'},
         testUrl: 'https://probe.test/204',
@@ -1035,7 +1127,7 @@ void main() {
       const config = Config(themeProps: ThemeProps());
       final restored = roundTrip(() => config.toJson(), Config.fromJson);
       expect(restored.currentProfileId, null);
-      expect(restored.networkProps.systemProxy, true);
+      expect(restored.networkProps.systemProxy, false);
       expect(restored.vpnProps.enable, true);
       expect(restored.hotKeyActions, isEmpty);
     });
@@ -1104,7 +1196,7 @@ void main() {
           'themeProps': const ThemeProps().toJson(),
           'overrideDns': overrideDns,
           'patchClashConfig': {
-            'dns-override-keys': ['nameserver', 'respect-rules'],
+            'dns-override-keys': ['nameserver', 'nameserver-policy'],
           },
         });
 
@@ -1165,7 +1257,7 @@ void main() {
         },
         'hotKeyActions': [
           {'action': 'future'},
-          {'action': 'mode', 'key': 1},
+          {'action': 'start', 'key': 1},
         ],
       };
 
@@ -1183,10 +1275,10 @@ void main() {
       expect(config.vpnProps.accessControlProps.acceptList, ['a']);
       expect(config.patchClashConfig.mixedPort, 7891);
       expect(config.patchClashConfig.mode, Mode.rule);
-      expect(config.patchClashConfig.tun.enable, true);
+      expect(config.patchClashConfig.tun.enable, system.isDesktop);
       expect(config.patchClashConfig.tun.stack, TunStack.gvisor);
       expect(config.hotKeyActions, [
-        const HotKeyAction(action: HotAction.mode, key: 1),
+        const HotKeyAction(action: HotAction.start, key: 1),
       ]);
     });
 
@@ -1202,13 +1294,7 @@ void main() {
         defaults.map((action) => action.action),
         Platform.isWindows
             ? isEmpty
-            : [
-                HotAction.view,
-                HotAction.start,
-                HotAction.mode,
-                HotAction.proxy,
-                HotAction.delayTest,
-              ],
+            : [HotAction.view, HotAction.start, HotAction.delayTest],
       );
       for (final action in defaults) {
         expect(
@@ -1223,13 +1309,31 @@ void main() {
       );
     });
 
+    test('only a fresh Windows config bypasses hosts without a dot', () {
+      expect(
+        Config.realFromJson(null).networkProps.bypassDomain,
+        Platform.isWindows
+            ? [...defaultBypassDomain, windowsLocalBypass]
+            : defaultBypassDomain,
+      );
+    });
+
+    test('a saved bypass list is kept as saved', () {
+      final config = Config.realFromJson({
+        'themeProps': const ThemeProps().toJson(),
+        'networkProps': {'bypassDomain': defaultBypassDomain},
+      });
+
+      expect(config.networkProps.bypassDomain, defaultBypassDomain);
+    });
+
     test('full config round-trip', () {
       const config = Config(
         currentProfileId: 42,
         hotKeyActions: [],
         appSettingProps: AppSettingProps(locale: 'en', autoLaunch: true),
         networkProps: NetworkProps(systemProxy: false),
-        vpnProps: VpnProps(enable: false),
+        vpnProps: VpnProps(enable: false, ipv6: true),
         themeProps: ThemeProps(
           primaryColor: 0xFF00FF00,
           themeMode: ThemeMode.system,
@@ -1241,7 +1345,8 @@ void main() {
       expect(restored.appSettingProps.locale, 'en');
       expect(restored.appSettingProps.autoLaunch, true);
       expect(restored.networkProps.systemProxy, false);
-      expect(restored.vpnProps.enable, false);
+      expect(restored.vpnProps.enable, true);
+      expect(restored.vpnProps.ipv6, true);
       expect(restored.windowProps.width, 1280);
       expect(restored.windowProps.height, 720);
     });
@@ -1259,6 +1364,67 @@ void main() {
       expect(config.windowProps, defaultWindowProps);
       expect(config.windowProps.size, defaultWindowSize);
     });
+
+    test(
+      'normalizeGhostHopConfig enforces platform TUN, Mode.rule, no proxy, and strips retired hotkeys',
+      () {
+        const dirty = Config(
+          themeProps: ThemeProps(),
+          appSettingProps: AppSettingProps(acceptedDisclaimerVersion: 0),
+          networkProps: NetworkProps(systemProxy: true, pacMode: true),
+          vpnProps: VpnProps(
+            enable: false,
+            systemProxy: true,
+            dnsHijacking: false,
+          ),
+          patchClashConfig: PatchClashConfig(
+            mode: Mode.global,
+            tun: Tun(enable: false),
+          ),
+          hotKeyActions: [
+            HotKeyAction(action: HotAction.view, key: 1),
+            HotKeyAction(action: HotAction.mode, key: 2),
+            HotKeyAction(action: HotAction.ruleMode, key: 3),
+            HotKeyAction(action: HotAction.globalMode, key: 4),
+            HotKeyAction(action: HotAction.directMode, key: 5),
+            HotKeyAction(action: HotAction.proxy, key: 6),
+            HotKeyAction(action: HotAction.tun, key: 7),
+            HotKeyAction(action: HotAction.start, key: 8),
+          ],
+        );
+
+        final desktop = normalizeGhostHopConfig(dirty, isDesktop: true);
+        expect(desktop.patchClashConfig.mode, Mode.rule);
+        expect(desktop.patchClashConfig.tun.enable, isTrue);
+        expect(desktop.networkProps.systemProxy, isFalse);
+        expect(desktop.networkProps.pacMode, isFalse);
+        expect(desktop.vpnProps.enable, isTrue);
+        expect(desktop.vpnProps.systemProxy, isFalse);
+        expect(desktop.vpnProps.dnsHijacking, isFalse);
+        expect(
+          desktop.appSettingProps.acceptedDisclaimerVersion,
+          disclaimerVersion,
+        );
+        expect(desktop.hotKeyActions.map((a) => a.action), [
+          HotAction.view,
+          HotAction.start,
+        ]);
+
+        final android = normalizeGhostHopConfig(
+          dirty.copyWith(
+            patchClashConfig: dirty.patchClashConfig.copyWith(
+              tun: const Tun(enable: true),
+            ),
+          ),
+          isDesktop: false,
+        );
+        expect(android.patchClashConfig.mode, Mode.rule);
+        expect(android.patchClashConfig.tun.enable, isFalse);
+        expect(android.vpnProps.enable, isTrue);
+        expect(android.vpnProps.systemProxy, isFalse);
+        expect(android.vpnProps.dnsHijacking, isFalse);
+      },
+    );
   });
 
   group('ProxyGroup definition', () {
@@ -1447,5 +1613,93 @@ void main() {
         );
       }
     });
+  });
+
+  group('RKN hardening: resolveEffectiveMixedPort & allowBypass lock (D2=A)', () {
+    test(
+      'returns 0 on Android TUN when safeMode, allowLan, and vpnSystemProxy are off',
+      () {
+        expect(
+          resolveEffectiveMixedPort(
+            mixedPort: 7890,
+            isAndroid: true,
+            safeMode: false,
+            allowLan: false,
+            vpnSystemProxy: false,
+          ),
+          0,
+        );
+        expect(
+          resolveEffectiveMixedPort(
+            mixedPort: 7890,
+            isAndroid: true,
+            safeMode: false,
+            allowLan: true,
+            vpnSystemProxy: false,
+          ),
+          7890,
+        );
+        expect(
+          resolveEffectiveMixedPort(
+            mixedPort: 7890,
+            isAndroid: true,
+            safeMode: true,
+            allowLan: false,
+            vpnSystemProxy: false,
+          ),
+          7890,
+        );
+        expect(
+          resolveEffectiveMixedPort(
+            mixedPort: 7890,
+            isAndroid: true,
+            safeMode: false,
+            allowLan: false,
+            vpnSystemProxy: true,
+          ),
+          7890,
+        );
+        expect(
+          resolveEffectiveMixedPort(
+            mixedPort: 7890,
+            isAndroid: false,
+            safeMode: false,
+            allowLan: false,
+            vpnSystemProxy: false,
+          ),
+          7890,
+        );
+      },
+    );
+
+    test(
+      'normalizeGhostHopConfig hard-locks allowBypass to false on every ingress',
+      () {
+        const raw = Config(
+          themeProps: defaultThemeProps,
+          vpnProps: VpnProps(
+            enable: false,
+            systemProxy: true,
+            allowBypass: true,
+          ),
+        );
+        final normalizedAndroid = normalizeGhostHopConfig(
+          raw,
+          isDesktop: false,
+        );
+        final normalizedDesktop = normalizeGhostHopConfig(raw, isDesktop: true);
+        expect(normalizedAndroid.vpnProps.allowBypass, isFalse);
+        expect(normalizedDesktop.vpnProps.allowBypass, isFalse);
+        expect(normalizedAndroid.vpnProps.enable, isTrue);
+        expect(normalizedAndroid.vpnProps.systemProxy, isFalse);
+
+        final decoded = Config.fromJson({
+          'themeProps': defaultThemeProps.toJson(),
+          'vpnProps': {'allowBypass': true, 'systemProxy': true},
+        });
+        expect(decoded.vpnProps.allowBypass, isFalse);
+        expect(decoded.vpnProps.systemProxy, isFalse);
+      },
+    );
   });
 }

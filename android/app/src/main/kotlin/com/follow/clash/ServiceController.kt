@@ -43,6 +43,7 @@ object ServiceController {
 
     // The Core listens exactly while a run exists, so every path that ends one closes it.
     private fun release() {
+        NetworkObserver.setTunnelActive(false)
         clearBinding()
         runtime = null
         Core.stopListener()
@@ -107,10 +108,42 @@ object ServiceController {
         }
 
         Core.startListener()
+        NetworkObserver.setTunnelActive(true, alreadyReset = options.enable)
         runtime = ServiceRuntime(
             vpn = options.enable,
             startedAtMillis = runtime?.startedAtMillis ?: System.currentTimeMillis(),
         )
+        true
+    }
+
+    suspend fun refreshVpn(options: VpnOptions): Boolean = lock.withLock {
+        val currentRuntime = runtime
+        val currentBinding = binding
+        if (!options.enable ||
+            currentRuntime?.vpn != true ||
+            currentBinding == null ||
+            currentBinding.component != VpnService::class.intent.component
+        ) {
+            return@withLock false
+        }
+
+        ServiceConfig.updateVpnOptions(options)
+        val result = currentBinding.useService { service ->
+            val vpnService = service as? VpnService
+                ?: error("Bound service is not VpnService")
+            vpnService.refresh(options)
+        }
+        if (result.isFailure) {
+            GlobalState.log("Unable to refresh VPN service: ${result.exceptionOrNull()}")
+            currentBinding.stopIfConnected()
+                .onFailure { error ->
+                    GlobalState.log("Unable to clean up failed VPN refresh: $error")
+                }
+            release()
+            return@withLock false
+        }
+
+        NetworkObserver.setTunnelActive(true, alreadyReset = true)
         true
     }
 
@@ -120,6 +153,7 @@ object ServiceController {
     }
 
     private suspend fun tearDownServices() {
+        NetworkObserver.setTunnelActive(false)
         binding?.useService { service -> service.stop() }
             ?.onFailure { error ->
                 GlobalState.log("Unable to stop background service: $error")

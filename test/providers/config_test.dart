@@ -70,15 +70,16 @@ void main() {
   group('NetworkSetting provider', () {
     test('default values', () {
       final value = container.read(networkSettingProvider);
-      expect(value.systemProxy, true);
+      expect(value.systemProxy, false);
+      expect(value.pacMode, false);
       expect(value.bypassDomain, defaultBypassDomain);
     });
 
     test('can update state', () {
       container
           .read(networkSettingProvider.notifier)
-          .update((_) => const NetworkProps(systemProxy: false));
-      expect(container.read(networkSettingProvider).systemProxy, false);
+          .update((_) => const NetworkProps(bypassPrivateRoute: false));
+      expect(container.read(networkSettingProvider).bypassPrivateRoute, false);
     });
   });
 
@@ -192,7 +193,7 @@ void main() {
       expect(config.vpnProps.enable, true);
       expect(config.vpnProps.systemProxy, false);
       expect(config.vpnProps.dnsHijacking, true);
-      expect(config.networkProps.systemProxy, true);
+      expect(config.networkProps.systemProxy, false);
       expect(config.currentProfileId, null);
       expect(config.hotKeyActions, isEmpty);
       expect(config.patchClashConfig, defaultPlatformClashConfig);
@@ -212,6 +213,21 @@ void main() {
       expect(config.currentProfileId, 99);
       expect(config.patchClashConfig.mixedPort, 7890);
       expect(config.excludeSSIDs, ['Office Wi-Fi']);
+    });
+  });
+
+  group('PatchClashConfig provider', () {
+    test('keeps its mixed port over a 0 and takes the rest', () {
+      final notifier = container.read(patchClashConfigProvider.notifier);
+      notifier.update((state) => state.copyWith(mixedPort: 7899));
+
+      notifier.update((state) => state.copyWith(mixedPort: 0, allowLan: true));
+      notifier.value = notifier.value.copyWith(mixedPort: 0, ipv6: true);
+
+      final config = container.read(patchClashConfigProvider);
+      expect(config.mixedPort, 7899);
+      expect(config.allowLan, isTrue);
+      expect(config.ipv6, isTrue);
     });
   });
 

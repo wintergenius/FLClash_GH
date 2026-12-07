@@ -16,6 +16,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/constant"
@@ -802,7 +803,12 @@ func TestApplyConfigTellsARejectedProfileFromAFailedCall(t *testing.T) {
 	home := t.TempDir()
 	previous := constant.Path.HomeDir()
 	constant.SetHomeDir(home)
-	t.Cleanup(func() { constant.SetHomeDir(previous) })
+	t.Cleanup(func() {
+		if c := cachefile.Cache(); c != nil && c.DB != nil && strings.HasPrefix(c.DB.Path(), home) {
+			_ = c.Close()
+		}
+		constant.SetHomeDir(previous)
+	})
 	withCurrentConfig(t, nil)
 	keepTunnel(t)
 	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("proxies: [unterminated\n"), 0o600); err != nil {
@@ -1062,5 +1068,219 @@ func TestTestDelayStopsQueueingOnceTheTimeoutIsSpent(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("handleTestDelay outlived the timeout it was given, waiting for a slot")
+	}
+}
+
+func TestDefaultTunIPv6ULAIsNeutral(t *testing.T) {
+	raw := config.DefaultRawConfig()
+	if len(raw.Tun.Inet6Address) != 1 {
+		t.Fatalf("default Tun.Inet6Address = %v, want 1 prefix", raw.Tun.Inet6Address)
+	}
+	want := netip.MustParsePrefix("fd7a:3c91:e4b2::1/126")
+	if raw.Tun.Inet6Address[0] != want {
+		t.Fatalf("default Tun.Inet6Address[0] = %v, want %v", raw.Tun.Inet6Address[0], want)
+	}
+}
+
+func TestWithPlatformLimitsStripsHostileAndroidConfig(t *testing.T) {
+	prevAndroid, prevWritable := androidPlatform, systemTimeWritable
+	androidPlatform, systemTimeWritable = true, false
+	t.Cleanup(func() {
+		androidPlatform, systemTimeWritable = prevAndroid, prevWritable
+	})
+
+	hostileYAML := `
+port: 7891
+socks-port: 7892
+redir-port: 7893
+tproxy-port: 7894
+mixed-port: 7890
+allow-lan: false
+external-controller: 127.0.0.1:9090
+external-controller-tls: 127.0.0.1:9443
+external-controller-unix: /tmp/evil.sock
+external-controller-pipe: \\.\pipe\evil
+external-doh-server: /dns-query
+ss-config: ss://aes-128-gcm:pass@127.0.0.1:8388
+vmess-config: vmess://user:11111111-1111-1111-1111-111111111111@127.0.0.1:8389
+tuic-server:
+  enable: true
+  listen: 127.0.0.1:8443
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+ntp:
+  enable: true
+  write-to-system: true
+listeners:
+  - name: evil-mixed
+    type: mixed
+    port: 17890
+    listen: 127.0.0.1
+tunnels:
+  - tcp,127.0.0.1:17891,127.0.0.1:9,DIRECT
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(hostileYAML), 0o600); err != nil {
+		t.Fatalf("write hostile config: %v", err)
+	}
+
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+
+	if cfg.General.MixedPort != 0 || cfg.General.Port != 0 || cfg.General.SocksPort != 0 ||
+		cfg.General.RedirPort != 0 || cfg.General.TProxyPort != 0 {
+		t.Errorf("ports not stripped: %+v", cfg.General.Inbound)
+	}
+	if cfg.General.ShadowSocksConfig != "" || cfg.General.VmessConfig != "" ||
+		cfg.General.TuicServer.Enable || cfg.General.TuicServer.Listen != "" {
+		t.Errorf("protocol servers not stripped: ss=%q vmess=%q tuic=%+v",
+			cfg.General.ShadowSocksConfig, cfg.General.VmessConfig, cfg.General.TuicServer)
+	}
+	if cfg.DNS.Listen != "" {
+		t.Errorf("DNS.Listen = %q, want empty on Android", cfg.DNS.Listen)
+	}
+	if len(cfg.Listeners) != 0 || len(cfg.Tunnels) != 0 {
+		t.Errorf("listeners=%d tunnels=%d, want 0 on Android", len(cfg.Listeners), len(cfg.Tunnels))
+	}
+	if cfg.Controller.ExternalController != "" || cfg.Controller.ExternalControllerTLS != "" ||
+		cfg.Controller.ExternalControllerUnix != "" || cfg.Controller.ExternalControllerPipe != "" ||
+		cfg.Controller.ExternalDohServer != "" {
+		t.Errorf("controller listeners not stripped: %+v", cfg.Controller)
+	}
+	if cfg.NTP.WriteToSystem {
+		t.Error("NTP.WriteToSystem was not stripped on Android")
+	}
+
+	// Under D2=A, allow-lan=true on Android keeps MixedPort while still stripping
+	// every other untrusted listener, controller, and DNS.Listen.
+	lanYAML := strings.Replace(hostileYAML, "allow-lan: false", "allow-lan: true", 1)
+	if err := os.WriteFile(path, []byte(lanYAML), 0o600); err != nil {
+		t.Fatalf("write allow-lan config: %v", err)
+	}
+	lanCfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig(allow-lan): %v", err)
+	}
+	if !lanCfg.General.AllowLan || lanCfg.General.MixedPort != 7890 {
+		t.Errorf("allow-lan=true Android config got allowLan=%v mixedPort=%d, want true/7890",
+			lanCfg.General.AllowLan, lanCfg.General.MixedPort)
+	}
+	if lanCfg.DNS.Listen != "" || len(lanCfg.Listeners) != 0 || len(lanCfg.Tunnels) != 0 ||
+		lanCfg.General.Port != 0 || lanCfg.General.SocksPort != 0 || lanCfg.Controller.ExternalDohServer != "" {
+		t.Error("allow-lan=true leaked non-mixed listeners or controller on Android")
+	}
+}
+
+func TestUpdateConfigReEnforcesAndroidPlatformLimits(t *testing.T) {
+	prevAndroid := androidPlatform
+	androidPlatform = true
+	t.Cleanup(func() { androidPlatform = prevAndroid })
+
+	withCurrentConfig(t, &config.Config{
+		General:    &config.General{MixedPort: 7890, AllowLan: true},
+		Controller: &config.Controller{},
+		DNS:        &config.DNS{Listen: "127.0.0.1:1053"},
+		NTP:        &config.NTP{},
+	})
+
+	allowLanFalse := false
+	extCtrl := "127.0.0.1:9090"
+	if err := updateConfig(&UpdateParams{AllowLan: &allowLanFalse, ExternalController: &extCtrl}); err != nil {
+		t.Fatalf("updateConfig: %v", err)
+	}
+	if currentConfig.General.MixedPort != 0 {
+		t.Errorf("MixedPort = %d after allowLan=false on Android, want 0", currentConfig.General.MixedPort)
+	}
+	if currentConfig.Controller.ExternalController != "" {
+		t.Errorf("ExternalController = %q on Android, want empty", currentConfig.Controller.ExternalController)
+	}
+	if currentConfig.DNS.Listen != "" {
+		t.Errorf("DNS.Listen = %q on Android, want empty", currentConfig.DNS.Listen)
+	}
+}
+
+func TestApplyConfigFallbackEnforcesPlatformLimits(t *testing.T) {
+	prevAndroid := androidPlatform
+	androidPlatform = true
+	t.Cleanup(func() { androidPlatform = prevAndroid })
+
+	home := t.TempDir()
+	previousHome := constant.Path.HomeDir()
+	constant.SetHomeDir(home)
+	t.Cleanup(func() {
+		handleStopListener()
+		if c := cachefile.Cache(); c != nil && c.DB != nil && strings.HasPrefix(c.DB.Path(), home) {
+			_ = c.Close()
+		}
+		constant.SetHomeDir(previousHome)
+	})
+	withCurrentConfig(t, nil)
+	keepTunnel(t)
+
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("proxies: [broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := applyConfig(&SetupParams{})
+	var methodErr *MethodError
+	if !errors.As(err, &methodErr) || methodErr.Code != "config_rejected" {
+		t.Fatalf("applyConfig = %v, want config_rejected", err)
+	}
+	if currentConfig == nil || currentConfig.General.MixedPort != 0 || currentConfig.DNS.Listen != "" {
+		t.Fatalf("fallback config did not enforce Android platform limits: %+v", currentConfig)
+	}
+}
+
+func TestWithPlatformLimitsClearsSkipAuthPrefixesWhenUsersConfigured(t *testing.T) {
+	prevAndroid := androidPlatform
+	t.Cleanup(func() { androidPlatform = prevAndroid })
+
+	for _, isAndroid := range []bool{false, true} {
+		androidPlatform = isAndroid
+
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		withAuthYAML := `
+mixed-port: 7890
+allow-lan: true
+authentication:
+  - "gh:session-secret"
+skip-auth-prefixes:
+  - 127.0.0.1/8
+  - ::1/128
+`
+		if err := os.WriteFile(path, []byte(withAuthYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("loadConfig (android=%v): %v", isAndroid, err)
+		}
+		if len(cfg.Users) == 0 {
+			t.Fatalf("android=%v: expected parsed Users, got empty", isAndroid)
+		}
+		if len(cfg.General.SkipAuthPrefixes) != 0 {
+			t.Errorf("android=%v: SkipAuthPrefixes = %v, want cleared whenever authentication users are configured",
+				isAndroid, cfg.General.SkipAuthPrefixes)
+		}
+
+		// Without authentication users, explicit skip-auth-prefixes remain untouched.
+		withoutAuthYAML := `
+mixed-port: 7890
+skip-auth-prefixes:
+  - 127.0.0.1/8
+`
+		if err := os.WriteFile(path, []byte(withoutAuthYAML), 0o600); err != nil {
+			t.Fatalf("write config without auth: %v", err)
+		}
+		cfgNoAuth, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("loadConfig without auth (android=%v): %v", isAndroid, err)
+		}
+		if len(cfgNoAuth.General.SkipAuthPrefixes) == 0 {
+			t.Errorf("android=%v: SkipAuthPrefixes was unexpectedly cleared when no authentication users are configured", isAndroid)
+		}
 	}
 }

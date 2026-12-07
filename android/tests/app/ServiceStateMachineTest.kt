@@ -61,12 +61,15 @@ private class FakeApp(
 ) : AppGateway {
     var beforeVpnPrepared: (() -> Unit)? = null
     var cancelledPreparations = 0
+    var notificationRequests = 0
     var localNetworkRequests = 0
 
     private var heldCallback: ((Boolean) -> Unit)? = null
 
-    override fun requestNotificationPermission(callback: (Boolean) -> Unit) =
+    override fun requestNotificationPermission(callback: (Boolean) -> Unit) {
+        notificationRequests++
         callback(notificationGranted)
+    }
 
     override fun requestLocalNetworkPermission(callback: (Boolean) -> Unit) {
         localNetworkRequests++
@@ -94,6 +97,7 @@ private class FakeHost(override val scope: CoroutineScope) : ServiceStateHost {
     var storedSharedState = configuredState()
     var setupResult: Result<String> = Result.success("")
     var startSucceeds = true
+    var refreshSucceeds = true
     var vpnPermissionGranted = true
     var localNetworkPermissionGranted = true
     var runsAsVpn: Boolean? = null
@@ -101,7 +105,10 @@ private class FakeHost(override val scope: CoroutineScope) : ServiceStateHost {
     var app: AppGateway? = null
     var duringSetup: (suspend () -> Unit)? = null
     var beforeStartService: (() -> Unit)? = null
+    var beforeRefreshService: (() -> Unit)? = null
     var lastStartOptions: VpnOptions? = null
+    var lastRefreshOptions: VpnOptions? = null
+    var runningVpnOptions: VpnOptions? = null
 
     override var runtime: ServiceRuntime? = null
     override val homeDirPath = "/data/user/0/com.follow.clash/files"
@@ -110,10 +117,14 @@ private class FakeHost(override val scope: CoroutineScope) : ServiceStateHost {
     val toasts = mutableListOf<String>()
     val logs = mutableListOf<String>()
     val notificationParams = mutableListOf<NotificationParams>()
+    val mitm = mutableListOf<Boolean>()
     var setupCalls = 0
     var startCalls = 0
+    var refreshCalls = 0
     var stopCalls = 0
     var stoppedNotifications = 0
+    var vpnRefreshedNotifications = 0
+    val stopFailures = mutableListOf<StartFailure?>()
     var lastInitParams: String? = null
     var lastSetupParams: String? = null
 
@@ -129,7 +140,13 @@ private class FakeHost(override val scope: CoroutineScope) : ServiceStateHost {
         notificationParams += params
     }
 
+    override fun updateMitm(enabled: Boolean) {
+        mitm += enabled
+    }
+
     override fun loadSharedState(): SharedState = storedSharedState
+
+    override fun currentRunningVpnOptions(): VpnOptions? = runningVpnOptions
 
     override fun isVpnPermissionGranted(): Boolean = vpnPermissionGranted
 
@@ -139,8 +156,13 @@ private class FakeHost(override val scope: CoroutineScope) : ServiceStateHost {
 
     override fun app(): AppGateway? = app
 
-    override fun notifyStopped() {
+    override fun notifyStopped(failure: StartFailure?) {
         stoppedNotifications++
+        stopFailures += failure
+    }
+
+    override fun notifyVpnRefreshed() {
+        vpnRefreshedNotifications++
     }
 
     override suspend fun quickSetup(initParams: String, setupParams: String): Result<String> {
@@ -158,13 +180,28 @@ private class FakeHost(override val scope: CoroutineScope) : ServiceStateHost {
         if (!startSucceeds) {
             return false
         }
+        runningVpnOptions = options
         runtime = ServiceRuntime(vpn = runsAsVpn ?: options.enable, startedAtMillis = STARTED_AT)
+        return true
+    }
+
+    override suspend fun refreshVpnService(options: VpnOptions): Boolean {
+        refreshCalls++
+        lastRefreshOptions = options
+        beforeRefreshService?.invoke()
+        if (!refreshSucceeds) {
+            runtime = null
+            runningVpnOptions = null
+            return false
+        }
+        runningVpnOptions = options
         return true
     }
 
     override suspend fun stopService() {
         stopCalls++
         runtime = null
+        runningVpnOptions = null
     }
 }
 
@@ -198,6 +235,17 @@ class ServiceStateMachineTest {
         )
 
         assertEquals(false, params.showStopAction)
+    }
+
+    @Test
+    fun `a synced shared state hands the service its MITM switch`() = runTest {
+        val host = FakeHost(backgroundScope)
+        val machine = ServiceStateMachine(host)
+
+        machine.syncSharedState(configuredState().copy(mitm = true))
+        machine.syncSharedState(configuredState())
+
+        assertEquals(listOf(true, false), host.mitm)
     }
 
     @Test
@@ -251,7 +299,7 @@ class ServiceStateMachineTest {
         assertFalse(machine.requestStart().await())
         assertEquals(RunState.STOPPED, machine.runState.value)
         assertFalse(machine.isRunRequested)
-        assertEquals(1, host.stoppedNotifications)
+        assertEquals(listOf(StartFailure.SERVICE), host.stopFailures)
     }
 
     @Test
@@ -264,16 +312,19 @@ class ServiceStateMachineTest {
     }
 
     @Test
-    fun `a denied notification permission cancels the start`() = runTest {
+    fun `a start skips notification permission prompt and starts vpn directly`() = runTest {
         val host = FakeHost(backgroundScope)
-        host.app = FakeApp(notificationGranted = false)
+        val app = FakeApp(notificationGranted = false)
+        host.app = app
         val machine = ServiceStateMachine(host)
-        machine.syncSharedState(configuredState())
+        machine.syncSharedState(configuredState(stack = "gvisor"))
 
-        assertFalse(machine.requestStart().await())
-        assertEquals(0, host.startCalls)
-        assertEquals(RunState.STOPPED, machine.runState.value)
-        assertEquals(1, host.stoppedNotifications)
+        assertTrue(machine.requestStart().await())
+        assertEquals(0, app.notificationRequests)
+        assertEquals(0, app.localNetworkRequests)
+        assertEquals(1, host.startCalls)
+        assertEquals(RunState.STARTED, machine.runState.value)
+        assertEquals(0, host.stoppedNotifications)
     }
 
     @Test
@@ -289,6 +340,7 @@ class ServiceStateMachineTest {
         assertTrue(machine.requestStart().await())
 
         assertTrue(machine.captureRequestToken() === token)
+        assertEquals(0, app.notificationRequests)
         assertEquals(0, app.localNetworkRequests)
         assertEquals(1, host.startCalls)
         assertEquals(0, host.stopCalls)
@@ -320,7 +372,7 @@ class ServiceStateMachineTest {
 
         assertFalse(machine.requestStart().await())
         assertEquals(0, host.startCalls)
-        assertEquals(1, host.stoppedNotifications)
+        assertEquals(listOf(StartFailure.VPN_PERMISSION), host.stopFailures)
     }
 
     /** Flutter opened the Core's listeners before asking, and may be gone before it hears back. */
@@ -416,9 +468,46 @@ class ServiceStateMachineTest {
         machine.syncSharedState(configuredState(stack = "system"))
 
         assertTrue(machine.requestStart().await())
+        assertEquals(0, app.notificationRequests)
         assertEquals(1, app.localNetworkRequests)
         assertEquals(1, host.startCalls)
         assertEquals("gvisor", host.lastStartOptions?.stack)
+    }
+
+    @Test
+    fun `the local network prompt is asked for mixed stack when vpn is enabled`() = runTest {
+        val host = FakeHost(backgroundScope)
+        val app = FakeApp(localNetworkGranted = true)
+        host.app = app
+        val machine = ServiceStateMachine(host)
+        machine.syncSharedState(configuredState(enable = true, stack = "mixed"))
+
+        assertTrue(machine.requestStart().await())
+        assertEquals(0, app.notificationRequests)
+        assertEquals(1, app.localNetworkRequests)
+        assertEquals("mixed", host.lastStartOptions?.stack)
+    }
+
+    @Test
+    fun `the local network prompt is skipped for non-kernel stacks and proxy-only starts`() = runTest {
+        for ((enable, stack) in listOf(
+            true to "gvisor",
+            true to "mips",
+            false to "system",
+            false to "mixed",
+        )) {
+            val host = FakeHost(backgroundScope)
+            val app = FakeApp(localNetworkGranted = false)
+            host.app = app
+            host.localNetworkPermissionGranted = false
+            val machine = ServiceStateMachine(host)
+            machine.syncSharedState(configuredState(enable = enable, stack = stack))
+
+            assertTrue("enable=$enable stack=$stack", machine.requestStart().await())
+            assertEquals("notification for enable=$enable stack=$stack", 0, app.notificationRequests)
+            assertEquals("localNetwork for enable=$enable stack=$stack", 0, app.localNetworkRequests)
+            assertEquals(stack, host.lastStartOptions?.stack)
+        }
     }
 
     @Test
@@ -880,4 +969,178 @@ class ServiceStateMachineTest {
         assertFalse(machine.captureRequestToken().running)
         assertEquals(RunState.STOPPED, machine.runState.value)
     }
+
+    @Test
+    fun `handleVpnRefreshAction refreshes active vpn and emits vpnRefreshed`() = runTest {
+        val host = FakeHost(backgroundScope)
+        val machine = ServiceStateMachine(host)
+        machine.syncSharedState(configuredState(enable = true, stack = "gvisor"))
+        machine.requestStart().await()
+
+        machine.handleVpnRefreshAction()
+
+        assertEquals(1, host.refreshCalls)
+        assertEquals("gvisor", host.lastRefreshOptions?.stack)
+        assertEquals(1, host.vpnRefreshedNotifications)
+        assertEquals(0, host.stoppedNotifications)
+        assertEquals(RunState.STARTED, machine.runState.value)
+        assertEquals(STARTED_AT, machine.awaitRunTime())
+    }
+
+    @Test
+    fun `handleVpnRefreshAction applies local network fallback when permission is revoked after start`() =
+        runTest {
+            val host = FakeHost(backgroundScope)
+            val machine = ServiceStateMachine(host)
+            machine.syncSharedState(configuredState(enable = true, stack = "system"))
+            machine.requestStart().await()
+            assertEquals("system", host.runningVpnOptions?.stack)
+
+            host.localNetworkPermissionGranted = false
+            machine.handleVpnRefreshAction()
+
+            assertEquals(1, host.refreshCalls)
+            assertEquals("gvisor", host.lastRefreshOptions?.stack)
+            assertEquals(1, host.vpnRefreshedNotifications)
+        }
+
+    @Test
+    fun `handleVpnRefreshAction uses running vpn options and ignores unconfirmed sharedState edits`() =
+        runTest {
+            val host = FakeHost(backgroundScope)
+            val machine = ServiceStateMachine(host)
+            val runningOptions = vpnOptions(enable = true, stack = "gvisor").copy(
+                ipv6 = false,
+                mtu = 1280,
+                accessControlProps = AccessControlProps(
+                    enable = true,
+                    mode = AccessControlMode.REJECT_SELECTED,
+                    acceptList = emptyList(),
+                    rejectList = listOf("ru.sberbankmobile"),
+                    autoRejectRussian = true,
+                ),
+            )
+            machine.syncSharedState(configuredState().copy(vpnOptions = runningOptions))
+            machine.requestStart().await()
+
+            // Simulate user editing ipv6, mtu, and switching mode to empty ACCEPT_SELECTED in UI
+            // without restarting VPN yet (AndroidManager immediately calls syncState).
+            val pendingUnconfirmed = runningOptions.copy(
+                ipv6 = true,
+                mtu = 1400,
+                accessControlProps = AccessControlProps(
+                    enable = true,
+                    mode = AccessControlMode.ACCEPT_SELECTED,
+                    acceptList = emptyList(),
+                    rejectList = emptyList(),
+                    autoRejectRussian = false,
+                ),
+            )
+            machine.syncSharedState(configuredState().copy(vpnOptions = pendingUnconfirmed))
+
+            machine.handleVpnRefreshAction()
+
+            assertEquals(1, host.refreshCalls)
+            assertEquals(runningOptions, host.lastRefreshOptions)
+            assertEquals(false, host.lastRefreshOptions?.ipv6)
+            assertEquals(1280, host.lastRefreshOptions?.mtu)
+            assertEquals(
+                AccessControlMode.REJECT_SELECTED,
+                host.lastRefreshOptions?.accessControlProps?.mode,
+            )
+            assertEquals(1, host.vpnRefreshedNotifications)
+            assertEquals(RunState.STARTED, machine.runState.value)
+        }
+
+    @Test
+    fun `handleVpnRefreshAction is a no-op when running vpn options are absent`() = runTest {
+        val host = FakeHost(backgroundScope)
+        val machine = ServiceStateMachine(host)
+        machine.syncSharedState(configuredState(enable = true))
+        machine.requestStart().await()
+        host.runningVpnOptions = null
+
+        machine.handleVpnRefreshAction()
+
+        assertEquals(0, host.refreshCalls)
+        assertEquals(0, host.vpnRefreshedNotifications)
+        assertEquals(RunState.STARTED, machine.runState.value)
+    }
+
+    @Test
+    fun `handleVpnRefreshAction is a no-op when stopped or running proxy-only`() = runTest {
+        val stoppedHost = FakeHost(backgroundScope)
+        val stoppedMachine = ServiceStateMachine(stoppedHost)
+        stoppedMachine.syncSharedState(configuredState(enable = true))
+        stoppedMachine.handleVpnRefreshAction()
+        assertEquals(0, stoppedHost.refreshCalls)
+        assertEquals(0, stoppedHost.vpnRefreshedNotifications)
+
+        val proxyHost = FakeHost(backgroundScope)
+        val proxyMachine = ServiceStateMachine(proxyHost)
+        proxyMachine.syncSharedState(configuredState(enable = false))
+        proxyMachine.requestStart().await()
+        proxyMachine.handleVpnRefreshAction()
+        assertEquals(0, proxyHost.refreshCalls)
+        assertEquals(0, proxyHost.vpnRefreshedNotifications)
+        assertEquals(RunState.STARTED, proxyMachine.runState.value)
+    }
+
+    @Test
+    fun `handleVpnRefreshAction settles to STOPPED and notifies failure when refresh fails`() =
+        runTest {
+            val host = FakeHost(backgroundScope)
+            val machine = ServiceStateMachine(host)
+            machine.syncSharedState(configuredState(enable = true))
+            machine.requestStart().await()
+            host.refreshSucceeds = false
+
+            machine.handleVpnRefreshAction()
+
+            assertEquals(1, host.refreshCalls)
+            assertEquals(0, host.vpnRefreshedNotifications)
+            assertEquals(1, host.stoppedNotifications)
+            assertEquals(listOf(StartFailure.SERVICE), host.stopFailures)
+            assertFalse(machine.isRunRequested)
+            assertEquals(RunState.STOPPED, machine.runState.value)
+        }
+
+    @Test
+    fun `handleVpnRefreshAction suppresses vpnRefreshed when a stop overtakes the refresh`() =
+        runTest {
+            val host = FakeHost(backgroundScope)
+            val machine = ServiceStateMachine(host)
+            machine.syncSharedState(configuredState(enable = true))
+            machine.requestStart().await()
+            host.beforeRefreshService = { machine.requestStop() }
+
+            machine.handleVpnRefreshAction()
+            testScheduler.runCurrent()
+
+            assertEquals(1, host.refreshCalls)
+            assertEquals(0, host.vpnRefreshedNotifications)
+            assertEquals(1, host.stopCalls)
+            assertEquals(RunState.STOPPED, machine.runState.value)
+        }
+
+    @Test
+    fun `handleVpnRefreshAction logs exception and settles to STOPPED when runtime is lost`() =
+        runTest {
+            val host = FakeHost(backgroundScope)
+            val machine = ServiceStateMachine(host)
+            machine.syncSharedState(configuredState(enable = true))
+            machine.requestStart().await()
+            host.beforeRefreshService = {
+                host.runtime = null
+                throw IllegalStateException("refresh binder died")
+            }
+
+            machine.handleVpnRefreshAction()
+
+            assertTrue(host.logs.any { it.contains("refresh binder died") })
+            assertEquals(0, host.vpnRefreshedNotifications)
+            assertEquals(listOf(StartFailure.SERVICE), host.stopFailures)
+            assertFalse(machine.isRunRequested)
+            assertEquals(RunState.STOPPED, machine.runState.value)
+        }
 }

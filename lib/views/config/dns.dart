@@ -1,13 +1,15 @@
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/mitm_network.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/form/form.dart';
 import 'package:fl_clash/l10n/l10n.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/pages/editor.dart';
+import 'package:fl_clash/providers/mitm.dart';
 import 'package:fl_clash/providers/state.dart';
 import 'package:fl_clash/views/config/override.dart';
 import 'package:fl_clash/widgets/widgets.dart';
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart' show mapEquals, visibleForTesting;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -117,6 +119,12 @@ ProfileOverrides _setProfileDns(ProfileOverrides overrides, _DnsState state) =>
 
 String _patchDnsDescription(AppLocalizations l) => l.dnsOverrideDesc;
 
+const _mitmKeys = {
+  DnsOverrideKey.nameserver: MitmNetworkKey.nameserver,
+  DnsOverrideKey.defaultNameserver: MitmNetworkKey.defaultNameserver,
+  DnsOverrideKey.fakeIpFilter: MitmNetworkKey.fakeIpFilter,
+};
+
 class DnsView extends OverrideView<DnsOverrideKey, Dns> {
   /// The keys written over the DNS of every subscription and file profile.
   const DnsView({super.key})
@@ -131,7 +139,21 @@ class DnsView extends OverrideView<DnsOverrideKey, Dns> {
         ),
       );
 
-  DnsView.profile(int profileId, {super.key})
+  @visibleForTesting
+  DnsView.forPlatform({super.key, required bool isAndroid})
+    : super(
+        spec: _DnsOverrideSpec(
+          const PatchOverrideTarget(
+            get: _patchDns,
+            set: _setPatchDns,
+            description: _patchDnsDescription,
+          ),
+          keys: DnsOverrideKey.normalProfileKeys,
+          isAndroid: isAndroid,
+        ),
+      );
+
+  DnsView.profile(int profileId, {super.key, bool? isAndroid})
     : super(
         spec: _ProfileDnsOverrideSpec(
           ProfileOverrideTarget(
@@ -142,24 +164,38 @@ class DnsView extends OverrideView<DnsOverrideKey, Dns> {
               profileId,
             ).select((state) => state.dns),
           ),
+          isAndroid: isAndroid,
         ),
       );
 }
 
 class _DnsOverrideSpec extends OverrideSpec<DnsOverrideKey, Dns> {
-  const _DnsOverrideSpec(this.target, {this.keys});
+  const _DnsOverrideSpec(this.target, {this.keys, this.isAndroid});
 
   @override
   final OverrideTarget<DnsOverrideKey, Dns> target;
 
   final Set<DnsOverrideKey>? keys;
+  final bool? isAndroid;
+
+  bool get _isAndroid => isAndroid ?? system.isAndroid;
 
   @override
   String title(AppLocalizations l) => 'DNS';
 
   @override
-  List<DnsOverrideKey> get values =>
-      keys == null ? DnsOverrideKey.values : [...?keys];
+  List<DnsOverrideKey> get values {
+    final base = keys == null ? DnsOverrideKey.values : [...?keys];
+    if (!_isAndroid) {
+      return base;
+    }
+    return [
+      for (final key in base)
+        if (key != DnsOverrideKey.listen &&
+            key != DnsOverrideKey.listenRoutingMark)
+          key,
+    ];
+  }
 
   @override
   NullStatusIllustration get illustration => NullStatusIllustration.dns;
@@ -172,6 +208,30 @@ class _DnsOverrideSpec extends OverrideSpec<DnsOverrideKey, Dns> {
 
   @override
   String label(DnsOverrideKey key, AppLocalizations l) => key.label(l);
+
+  @override
+  List<String> notesOf(
+    WidgetRef ref,
+    Iterable<DnsOverrideKey> keys,
+    AppLocalizations l,
+  ) {
+    final takeover = ref.watch(mitmTakeoverProvider).value;
+    if (takeover == null) {
+      return const [];
+    }
+    final policy = keys.contains(DnsOverrideKey.nameserverPolicy)
+        ? ref.watch(target.selectModel((dns) => dns.nameserverPolicy))
+        : const <String, String>{};
+    return [
+      for (final key in keys)
+        if (takeover.keys[_mitmKeys[key]] case final module?)
+          '${key.label(l)}: ${l.mitmChangeReplacedBy(module)}',
+      for (final MapEntry(key: domain, value: module)
+          in takeover.nameserverPolicy.entries)
+        if (policy.containsKey(domain))
+          '$domain: ${l.mitmChangeReplacedBy(module)}',
+    ];
+  }
 
   @override
   ConfigLabel? description(DnsOverrideKey key) => key.description;
@@ -339,7 +399,7 @@ class _DnsOverrideSpec extends OverrideSpec<DnsOverrideKey, Dns> {
 
 class _ProfileDnsOverrideSpec extends _DnsOverrideSpec
     with OverrideQuickEdit<DnsOverrideKey, Dns> {
-  const _ProfileDnsOverrideSpec(super.target);
+  const _ProfileDnsOverrideSpec(super.target, {super.isAndroid});
 
   @override
   String overrideYaml(Dns model, Set<DnsOverrideKey> keys) =>

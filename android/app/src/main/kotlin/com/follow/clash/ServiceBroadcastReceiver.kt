@@ -37,6 +37,8 @@ class ServiceBroadcastReceiver : BroadcastReceiver() {
             BroadcastAction.VPN_START_REQUESTED.action -> ServiceState.handleStartAction()
 
             BroadcastAction.VPN_REVOKED.action -> ServiceState.handleVpnRevokeAction()
+
+            BroadcastAction.VPN_REFRESH_REQUESTED.action -> ServiceState.handleVpnRefreshAction()
         }
     }
 

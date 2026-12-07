@@ -1,22 +1,8 @@
+import 'package:fl_clash/common/constant.dart';
 import 'package:fl_clash/common/protocol.dart';
 import 'package:test/test.dart';
 
 void main() {
-  group('ProtocolRegistrationPlan', () {
-    test('builds registry writes for URL protocol registration', () {
-      const plan = ProtocolRegistrationPlan(
-        scheme: 'flclash',
-        executable: r'C:\Program Files\FlClash\FlClash.exe',
-      );
-
-      expect(plan.protocolKey, r'Software\Classes\flclash');
-      expect(plan.commandKey, r'shell\open\command');
-      expect(plan.protocolValueName, 'URL Protocol');
-      expect(plan.protocolValue, '');
-      expect(plan.command, r'"C:\Program Files\FlClash\FlClash.exe" "%1"');
-    });
-  });
-
   group('LinuxProtocolRegistrationPlan', () {
     const plan = LinuxProtocolRegistrationPlan(
       schemes: protocolSchemes,
@@ -33,7 +19,7 @@ void main() {
         plan.desktopEntry,
         '[Desktop Entry]\n'
         'Type=Application\n'
-        'Name=FlClash\n'
+        'Name=$appName\n'
         'NoDisplay=true\n'
         'Exec="/home/me/Apps/FlClash.AppImage" %u\n'
         'MimeType=x-scheme-handler/clash;x-scheme-handler/clashmeta;'
@@ -60,5 +46,33 @@ void main() {
 
       expect(plan.exec, r'"/opt/my \"apps\"/\$HOME/100%%/Fl\`Clash\\bin" %u');
     });
+
+    test(
+      'OS registration claims only flclash while parsing keeps all schemes',
+      () {
+        expect(osProtocolSchemes, ['flclash']);
+        expect(protocolSchemes, ['clash', 'clashmeta', 'flclash']);
+
+        const osPlan = LinuxProtocolRegistrationPlan(
+          schemes: osProtocolSchemes,
+          executable: '/home/me/Apps/FlClash.AppImage',
+          applicationsDir: '/home/me/.local/share/applications',
+        );
+        expect(
+          osPlan.desktopEntry,
+          '[Desktop Entry]\n'
+          'Type=Application\n'
+          'Name=$appName\n'
+          'NoDisplay=true\n'
+          'Exec="/home/me/Apps/FlClash.AppImage" %u\n'
+          'MimeType=x-scheme-handler/flclash;\n',
+        );
+        expect(osPlan.xdgMimeArguments, [
+          'default',
+          'flclash-url-handler.desktop',
+          'x-scheme-handler/flclash',
+        ]);
+      },
+    );
   });
 }

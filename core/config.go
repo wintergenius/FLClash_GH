@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
@@ -102,7 +103,10 @@ func handleDecryptConfig(params DecryptConfigParams) (string, error) {
 
 // mihomo writes the NTP time with settimeofday, which Android's app seccomp
 // policy answers by killing the process rather than with EPERM.
-var systemTimeWritable = runtime.GOOS != "android"
+var (
+	systemTimeWritable = runtime.GOOS != "android"
+	androidPlatform    = features.Android
+)
 
 func loadConfig(path string) (*config.Config, error) {
 	buf, err := os.ReadFile(path)
@@ -117,9 +121,44 @@ func loadConfig(path string) (*config.Config, error) {
 }
 
 func withPlatformLimits(cfg *config.Config) *config.Config {
-	if cfg.NTP.WriteToSystem && !systemTimeWritable {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.NTP != nil && cfg.NTP.WriteToSystem && !systemTimeWritable {
 		log.Warnln("ntp write-to-system ignored: Android does not let apps set the system time")
 		cfg.NTP.WriteToSystem = false
+	}
+	if cfg.General != nil && len(cfg.Users) > 0 {
+		// Mirror applyAuthentication: a loopback exemption would let any local app
+		// bypass configured credentials when loaded directly from config.yaml.
+		cfg.General.SkipAuthPrefixes = nil
+	}
+	if androidPlatform {
+		if cfg.DNS != nil {
+			cfg.DNS.Listen = ""
+		}
+		cfg.Listeners = nil
+		cfg.Tunnels = nil
+		if cfg.Controller != nil {
+			cfg.Controller.ExternalController = ""
+			cfg.Controller.ExternalControllerTLS = ""
+			cfg.Controller.ExternalControllerUnix = ""
+			cfg.Controller.ExternalControllerPipe = ""
+			cfg.Controller.ExternalDohServer = ""
+		}
+		if cfg.General != nil {
+			cfg.General.ShadowSocksConfig = ""
+			cfg.General.VmessConfig = ""
+			cfg.General.TuicServer.Enable = false
+			cfg.General.TuicServer.Listen = ""
+			cfg.General.Port = 0
+			cfg.General.SocksPort = 0
+			cfg.General.RedirPort = 0
+			cfg.General.TProxyPort = 0
+			if !cfg.General.AllowLan {
+				cfg.General.MixedPort = 0
+			}
+		}
 	}
 	return cfg
 }
@@ -138,6 +177,12 @@ func loadSetupConfig(params *SetupParams) (*config.Config, error) {
 
 func applyConfig(params *SetupParams) error {
 	runtime.GC()
+	seq, action, err := applyConfigLocked(params)
+	runOutboundLifecycleAction(seq, action)
+	return err
+}
+
+func applyConfigLocked(params *SetupParams) (uint64, tunOutboundAction, error) {
 	configMu.Lock()
 	defer configMu.Unlock()
 
@@ -155,31 +200,43 @@ func applyConfig(params *SetupParams) error {
 		)
 		fallback, fallbackErr := config.ParseRawConfig(config.DefaultRawConfig())
 		if fallbackErr != nil {
-			return err
+			return 0, tunOutboundNone, err
 		}
-		cfg = fallback
+		cfg = withPlatformLimits(fallback)
 	}
 
-	cancelPostRoamCheck()
 	currentConfig = cfg
 	hub.ApplyConfig(cfg)
+	currentRuleTable.observe()
 	patchSelectGroup(params.SelectedMap)
+	res := updateListeners(cfg)
+	var seq uint64
+	if res.bumpSeq {
+		seq = outboundLifecycleSeq.Add(1)
+	}
+	// After the listeners: a probe sent while the TUN is rebuilt carries the
+	// older epoch, and its failure goes with it.
 	bumpRouteEpoch()
-	updateListeners(cfg)
 	reconcileGeoUpdater()
 	scheduleLoadMemoryRelease()
 	if err != nil {
 		// The host tells this apart from a call that failed: the default config runs.
-		return &MethodError{Code: "config_rejected", Message: err.Error()}
+		return seq, res.action, &MethodError{Code: "config_rejected", Message: err.Error()}
 	}
-	return nil
+	return seq, res.action, nil
 }
 
 func updateConfig(params *UpdateParams) error {
+	seq, action, err := updateConfigLocked(params)
+	runOutboundLifecycleAction(seq, action)
+	return err
+}
+
+func updateConfigLocked(params *UpdateParams) (uint64, tunOutboundAction, error) {
 	configMu.Lock()
 	defer configMu.Unlock()
 	if currentConfig == nil {
-		return errConfigNotApplied
+		return 0, tunOutboundNone, errConfigNotApplied
 	}
 
 	general := currentConfig.General
@@ -232,8 +289,15 @@ func updateConfig(params *UpdateParams) error {
 	if params.Options != nil {
 		applyOptions(*params.Options)
 	}
+	if androidPlatform {
+		withPlatformLimits(currentConfig)
+	}
 
-	updateListeners(currentConfig)
+	res := updateListeners(currentConfig)
+	var seq uint64
+	if res.bumpSeq {
+		seq = outboundLifecycleSeq.Add(1)
+	}
 	for geoType, link := range params.GeoXUrl {
 		setGeoResourceUrl(geoType, link)
 	}
@@ -241,7 +305,7 @@ func updateConfig(params *UpdateParams) error {
 	if routeChange != routeUnchanged {
 		changeRoute(routeChange)
 	}
-	return nil
+	return seq, res.action, nil
 }
 
 func applyOptions(options CoreOptions) {
@@ -291,6 +355,21 @@ func routeConfig(cfg *config.Config) *route.Config {
 
 func patchController(params *UpdateParams) {
 	controller := currentConfig.Controller
+	if androidPlatform {
+		if controller.ExternalController != "" ||
+			controller.ExternalControllerTLS != "" ||
+			controller.ExternalControllerUnix != "" ||
+			controller.ExternalControllerPipe != "" ||
+			controller.ExternalDohServer != "" {
+			controller.ExternalController = ""
+			controller.ExternalControllerTLS = ""
+			controller.ExternalControllerUnix = ""
+			controller.ExternalControllerPipe = ""
+			controller.ExternalDohServer = ""
+			route.ReCreateServer(routeConfig(currentConfig))
+		}
+		return
+	}
 	address, secret := controller.ExternalController, controller.Secret
 	if params.ExternalController != nil {
 		address = *params.ExternalController

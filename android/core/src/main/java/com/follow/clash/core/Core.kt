@@ -21,6 +21,8 @@ object Core {
 
     fun resetNetwork() = Mobile.resetNetwork()
 
+    fun networkLost() = Mobile.networkLost()
+
     private fun parseInetSocketAddress(address: String): InetSocketAddress {
         val uri = URI("tcp://$address")
         val host = requireNotNull(uri.host) { "Missing host in address: $address" }

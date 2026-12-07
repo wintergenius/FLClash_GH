@@ -84,7 +84,7 @@ func Start(fd int, stack, address, dns, rawOptions string) *sing_tun.Listener {
 
 	mtu := settings.MTU
 	if mtu == 0 {
-		mtu = 1360
+		mtu = 1280
 	}
 
 	options := LC.Tun{

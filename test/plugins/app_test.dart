@@ -8,6 +8,7 @@ import 'package:fl_clash/common/exception.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rust_api/rust_api.dart' show NetworkState;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -73,6 +74,30 @@ void main() {
       expect(requested, ['com.a', '', 'com.b']);
     },
   );
+
+  test('a package Android answers with the default icon has none of its '
+      'own', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          final packageName = call.arguments['packageName'] as String;
+          return packageName == 'com.own'
+              ? '/icons/com.own.webp'
+              : '/icons/default_icon.webp';
+        });
+
+    final app = App();
+    expect(app.getCachedOwnPackageIcon('com.own'), isNull);
+    final own = await app.getOwnPackageIcon('com.own');
+    expect(own, isNotNull);
+    expect(own, isNot(await app.getPackageIcon('')));
+    expect(app.getCachedOwnPackageIcon('com.own')?.icon, same(own));
+
+    expect(app.getCachedOwnPackageIcon('com.gone'), isNull);
+    expect(await app.getOwnPackageIcon('com.gone'), isNull);
+    expect(app.getCachedOwnPackageIcon('com.gone'), isNotNull);
+    expect(app.getCachedOwnPackageIcon('com.gone')?.icon, isNull);
+    expect(await app.getOwnPackageIcon(''), isNull);
+  });
 
   test(
     'asks Android for a bounded number of package icons at a time',
@@ -172,6 +197,47 @@ void main() {
 
     expect(changes, 1);
   });
+
+  test(
+    'forwards every networkChanged event including same-flag Wi-Fi handoffs',
+    () async {
+      final watchCalls = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            if (call.method == 'watchNetwork') {
+              watchCalls.add(call.arguments as bool);
+              return true;
+            }
+            return null;
+          });
+
+      Future<void> emitNetwork(bool wifi, bool vpn) {
+        return TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+              channel.name,
+              channel.codec.encodeMethodCall(
+                MethodCall('networkChanged', {'wifi': wifi, 'vpn': vpn}),
+              ),
+              (_) {},
+            );
+      }
+
+      final received = <(bool, bool)>[];
+      final sub = App().networkChanges.listen((NetworkState state) {
+        received.add((state.wifi, state.vpn));
+      });
+      await emitNetwork(true, false);
+      // Direct Wi-Fi A -> Wi-Fi B handoff emits another (wifi: true, vpn: false)
+      // after DefaultNetworkWatcher filters by netHandle; Dart must NOT drop it.
+      await emitNetwork(true, false);
+      await emitNetwork(false, true);
+      await pumpEventQueue();
+
+      expect(received, [(true, false), (true, false), (false, true)]);
+      await sub.cancel();
+      expect(watchCalls, [true, false]);
+    },
+  );
 
   test('reports the installed apps permission Android answers with', () async {
     final methods = <String>[];

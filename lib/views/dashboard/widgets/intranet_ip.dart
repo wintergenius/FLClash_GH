@@ -20,13 +20,6 @@ Future<void> copyToClipboard(BuildContext context, String text) async {
   }
 }
 
-typedef _LanRowMetrics = ({
-  EdgeInsets padding,
-  double titleStart,
-  double radius,
-  double icon,
-});
-
 class IntranetIpCard extends ConsumerWidget {
   const IntranetIpCard({super.key});
 
@@ -49,19 +42,6 @@ class IntranetIpCard extends ConsumerWidget {
         : density.isCompact
         ? (style: AppTextStyle.title2, top: 8.0)
         : (style: AppTextStyle.title2, top: 10.0);
-    final _LanRowMetrics row = density.isCompact
-        ? (
-            padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-            titleStart: 12,
-            radius: 16,
-            icon: 32,
-          )
-        : (
-            padding: const EdgeInsets.fromLTRB(10, 10, 12, 10),
-            titleStart: 14,
-            radius: 20,
-            icon: 38,
-          );
     final style = DashboardText.figure(
       context,
       figure.style,
@@ -71,9 +51,6 @@ class IntranetIpCard extends ConsumerWidget {
         : allowLan
         ? '$localIp:$port'
         : localIp;
-    void change(bool value) => ref
-        .read(patchClashConfigProvider.notifier)
-        .update((state) => state.copyWith(allowLan: value));
     return DashboardCard(
       semanticLabel: appLocalizations.intranetIP,
       child: Column(
@@ -112,35 +89,6 @@ class IntranetIpCard extends ConsumerWidget {
                 final ip => DashboardFitText(ip, style: style),
               },
             ),
-          ),
-          if (mobile) const SizedBox(height: 14) else const Spacer(),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final title = appLocalizations.allowLan;
-              final showIcon = DashboardSwitchRow.iconFits(
-                context,
-                width: constraints.maxWidth,
-                iconSize: row.icon,
-                padding: row.padding,
-                titles: [title],
-              );
-              return DashboardSwitchRow(
-                glyph: AppGlyphs.wifi,
-                title: title,
-                subtitle: allowLan
-                    ? appLocalizations.portValue(port)
-                    : appLocalizations.disabled,
-                value: allowLan,
-                iconSize: row.icon,
-                padding: showIcon
-                    ? row.padding
-                    : row.padding.copyWith(left: row.titleStart),
-                radius: row.radius,
-                showIcon: showIcon,
-                onTap: () => change(!allowLan),
-                onChanged: change,
-              );
-            },
           ),
         ],
       ),

@@ -37,7 +37,11 @@ internal interface ServiceStateHost {
 
     fun updateNotificationParams(params: NotificationParams)
 
+    fun updateMitm(enabled: Boolean)
+
     fun loadSharedState(): SharedState
+
+    fun currentRunningVpnOptions(): VpnOptions?
 
     fun isVpnPermissionGranted(): Boolean
 
@@ -47,11 +51,15 @@ internal interface ServiceStateHost {
 
     fun app(): AppGateway?
 
-    fun notifyStopped()
+    fun notifyStopped(failure: StartFailure? = null)
+
+    fun notifyVpnRefreshed()
 
     suspend fun quickSetup(initParams: String, setupParams: String): Result<String>
 
     suspend fun startService(options: VpnOptions): Boolean
+
+    suspend fun refreshVpnService(options: VpnOptions): Boolean
 
     suspend fun stopService()
 }
@@ -103,7 +111,11 @@ internal object AndroidServiceStateHost : ServiceStateHost {
     override fun updateNotificationParams(params: NotificationParams) =
         ServiceConfig.updateNotificationParams(params)
 
+    override fun updateMitm(enabled: Boolean) = ServiceConfig.updateMitm(enabled)
+
     override fun loadSharedState(): SharedState = GlobalState.application.sharedState
+
+    override fun currentRunningVpnOptions(): VpnOptions? = ServiceConfig.vpnOptions
 
     override fun isVpnPermissionGranted(): Boolean =
         VpnService.prepare(GlobalState.application) == null
@@ -135,8 +147,12 @@ internal object AndroidServiceStateHost : ServiceStateHost {
         }
     }
 
-    override fun notifyStopped() {
-        flutterEngine?.plugin<ServicePlugin>()?.notifyStopped()
+    override fun notifyStopped(failure: StartFailure?) {
+        flutterEngine?.plugin<ServicePlugin>()?.notifyStopped(failure)
+    }
+
+    override fun notifyVpnRefreshed() {
+        flutterEngine?.plugin<ServicePlugin>()?.notifyVpnRefreshed()
     }
 
     override suspend fun quickSetup(initParams: String, setupParams: String): Result<String> =
@@ -144,6 +160,9 @@ internal object AndroidServiceStateHost : ServiceStateHost {
 
     override suspend fun startService(options: VpnOptions): Boolean =
         ServiceController.start(options)
+
+    override suspend fun refreshVpnService(options: VpnOptions): Boolean =
+        ServiceController.refreshVpn(options)
 
     override suspend fun stopService() = ServiceController.stop()
 }

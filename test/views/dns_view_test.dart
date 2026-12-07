@@ -24,7 +24,11 @@ void main() {
 
   late ProviderContainer container;
 
-  Future<void> pumpView(WidgetTester tester, {bool profile = false}) async {
+  Future<void> pumpView(
+    WidgetTester tester, {
+    bool profile = false,
+    bool? isAndroid,
+  }) async {
     tester.view.physicalSize = const Size(1200, 1000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -49,12 +53,16 @@ void main() {
         .read(viewSizeProvider.notifier)
         .update((_) => const Size(1200, 1000));
 
+    final Widget view = profile
+        ? DnsView.profile(_profileId, isAndroid: isAndroid)
+        : isAndroid == null
+        ? const DnsView()
+        : DnsView.forPlatform(isAndroid: isAndroid);
+
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: TestApp(
-          child: profile ? DnsView.profile(_profileId) : const DnsView(),
-        ),
+        child: TestApp(child: view),
       ),
     );
     await tester.pump();
@@ -173,8 +181,18 @@ void main() {
 
     await openAddSheet(tester);
 
-    expect(find.text('Direct Nameserver'), findsOneWidget);
-    expect(find.text(currentAppLocalizations.respectRules), findsNothing);
+    expect(find.text(currentAppLocalizations.respectRules), findsOneWidget);
+    expect(find.text(currentAppLocalizations.fakeipTtl), findsNothing);
+    await tester.scrollUntilVisible(
+      find.text('Direct Nameserver'),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(SelectionSheet<DnsOverrideKey>),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     expect(find.text('Nameserver Policy'), findsNothing);
     expect(find.text(currentAppLocalizations.fallbackFilter), findsNothing);
   });
@@ -277,14 +295,11 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(config().dnsOverrideKeys, hasLength(3));
-    expect(
-      config().dns.overrideJson(config().dnsOverrideKeys, keepEmpty: true),
-      {
-        'listen': '',
-        'default-nameserver': <String>[],
-        'nameserver': ['1.1.1.1'],
-      },
-    );
+    expect(config().dns.overrideJson(config().dnsOverrideKeys), {
+      'listen': '',
+      'default-nameserver': <String>[],
+      'nameserver': ['1.1.1.1'],
+    });
   });
 
   testWidgets('the DNS mode options read as mihomo writes them and leave '
@@ -377,8 +392,8 @@ void main() {
       );
     });
 
-    testWidgets('a list entry closed unchanged stays and one emptied is '
-        'taken off', (tester) async {
+    testWidgets('a list entry closed unchanged stays and one emptied keeps '
+        'its key', (tester) async {
       await pumpView(tester, profile: true);
       setProfileKeys({DnsOverrideKey.nameserver, DnsOverrideKey.fallback});
       container
@@ -406,8 +421,11 @@ void main() {
           .widget<ConfigListEditItem>(nameserver)
           .onChanged(tester.element(nameserver) as WidgetRef, const []);
       await tester.pumpAndSettle();
-      expect(overrides().dnsOverrideKeys, {DnsOverrideKey.fallback});
-      expect(overrides().dns.nameserver, defaultDns.nameserver);
+      expect(overrides().dnsOverrideKeys, {
+        DnsOverrideKey.nameserver,
+        DnsOverrideKey.fallback,
+      });
+      expect(overrides().dns.nameserver, isEmpty);
     });
 
     testWidgets('a policy entry summarises its rules', (tester) async {
@@ -524,5 +542,34 @@ void main() {
       await tester.pumpAndSettle();
       expect(overrides().dnsOverrideKeys, {DnsOverrideKey.nameserverPolicy});
     });
+
+    testWidgets(
+      'Android hides listen and listenRoutingMark on both app-wide and profile DNS views',
+      (tester) async {
+        final l = currentAppLocalizations;
+        await pumpView(tester, isAndroid: true);
+        setKeys({
+          DnsOverrideKey.listen,
+          DnsOverrideKey.listenRoutingMark,
+          DnsOverrideKey.ipv6,
+        });
+        await tester.pump();
+        expect(find.text(l.listen), findsNothing);
+        expect(find.text(l.listenRoutingMark), findsNothing);
+        expect(find.text('IPv6'), findsOneWidget);
+
+        await tester.tap(find.byTooltip(l.addOverrideEntry));
+        await tester.pumpAndSettle();
+        expect(inSheet(l.listen), findsNothing);
+        expect(inSheet(l.listenRoutingMark), findsNothing);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        await pumpView(tester, profile: true, isAndroid: true);
+        await openAddSheet(tester, profile: true);
+        expect(inSheet(l.listen), findsNothing);
+        expect(inSheet(l.listenRoutingMark), findsNothing);
+      },
+    );
   });
 }

@@ -98,7 +98,7 @@ class Migration {
 
   /// One-off setting changes for upgrades, apart from [currentVersion], which
   /// backups carry and an older app refuses when it is newer than its own.
-  static const upgradeVersion = 6;
+  static const upgradeVersion = 7;
 
   Config _applyUpgrade(int version, Config config) => switch (version) {
     1 => _resetThemeColors(config),
@@ -107,6 +107,7 @@ class Migration {
     4 => _turnOffSidebarBlur(config),
     5 => _migrateGhostHopAndroidDefaults(config),
     6 => _migrateGhostHopRussianSplitTunnel(config, isAndroid: _isAndroid),
+    7 => _migrateGhostHopV107(config, isDesktop: !_isAndroid),
     _ => config,
   };
 
@@ -264,10 +265,7 @@ Config _migrateGhostHopAndroidDefaults(Config config) {
       if (!_legacyChineseBypassDomains.contains(domain)) domain,
   ];
   return config.copyWith(
-    vpnProps: config.vpnProps.copyWith(
-      systemProxy: false,
-      dnsHijacking: true,
-    ),
+    vpnProps: config.vpnProps.copyWith(systemProxy: false, dnsHijacking: true),
     networkProps: config.networkProps.copyWith(bypassDomain: cleanedBypass),
   );
 }
@@ -295,6 +293,61 @@ Config _migrateGhostHopRussianSplitTunnel(
       ),
     ),
   );
+}
+
+// Applies v1.0.7 defaults: upstream former-host fixes, MTU 1360/9000 -> 1280,
+// and GhostHop UX lock-in normalization.
+Config _migrateGhostHopV107(Config config, {required bool isDesktop}) {
+  var upgraded = _fixFormerDefaultHosts(config);
+  final mtu = upgraded.patchClashConfig.tun.mtu;
+  if (mtu == 1360 || mtu == 9000) {
+    upgraded = upgraded.copyWith.patchClashConfig.tun(mtu: defaultTunMtu);
+  }
+  return normalizeGhostHopConfig(upgraded, isDesktop: isDesktop);
+}
+
+// Wrong former defaults, which stored lists keep as the user's own entries.
+final _formerBypassDefaults = {
+  '172.2*': [for (var i = 0; i < 10; i++) '172.2$i.*'],
+};
+const _formerFakeIpFilterDefaults = {
+  'dns.msftnsci.com': ['dns.msftncsi.com'],
+  'www.msftnsci.com': ['www.msftncsi.com'],
+};
+
+Config _fixFormerDefaultHosts(Config config) {
+  final dns = config.patchClashConfig.dns;
+  return config.copyWith(
+    networkProps: config.networkProps.copyWith(
+      bypassDomain: _replacing(
+        config.networkProps.bypassDomain,
+        _formerBypassDefaults,
+      ),
+    ),
+    patchClashConfig: config.patchClashConfig.copyWith(
+      dns: dns.copyWith(
+        fakeIpFilter: _replacing(dns.fakeIpFilter, _formerFakeIpFilterDefaults),
+      ),
+    ),
+  );
+}
+
+List<String> _replacing(List<String> hosts, Map<String, List<String>> former) {
+  if (!hosts.any(former.containsKey)) {
+    return hosts;
+  }
+  final added = <String>{};
+  return [
+    for (final host in hosts)
+      ...switch (former[host]) {
+        null => [host],
+        final replacements => [
+          for (final replacement in replacements)
+            if (!hosts.contains(replacement) && added.add(replacement))
+              replacement,
+        ],
+      },
+  ];
 }
 
 bool _isV0(Map<String, Object?>? configMap) =>

@@ -1,19 +1,157 @@
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
-import 'package:device_info_plus/device_info_plus.dart';
+import 'package:ffi/ffi.dart';
 import 'package:fl_clash/common/preferences.dart';
 import 'package:fl_clash/common/print.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'package:win32_registry/win32_registry.dart';
+import 'package:rust_api/rust_api.dart' as rust_api;
 
 const _fallbackPrefKey = 'ghosthop_hwid_fallback_v1';
 const _brokenAndroidEmulatorId = '9774d56d682e549c';
 final _asciiAlphaNumPattern = RegExp(r'[A-Za-z0-9]');
+
+// Win32 HKEY_LOCAL_MACHINE = (HKEY)(ULONG_PTR)((LONG)0x80000002).
+final int _hkeyLocalMachine = 0x80000002.toSigned(32);
+const _rrfRtRegSz = 0x00000002;
+const _errorSuccess = 0;
+
+typedef _RegGetValueWNative =
+    Int32 Function(
+      IntPtr hkey,
+      Pointer<Utf16> lpSubKey,
+      Pointer<Utf16> lpValue,
+      Uint32 dwFlags,
+      Pointer<Uint32> pdwType,
+      Pointer<Void> pvData,
+      Pointer<Uint32> pcbData,
+    );
+
+typedef _RegGetValueWDart =
+    int Function(
+      int hkey,
+      Pointer<Utf16> lpSubKey,
+      Pointer<Utf16> lpValue,
+      int dwFlags,
+      Pointer<Uint32> pdwType,
+      Pointer<Void> pvData,
+      Pointer<Uint32> pcbData,
+    );
+
+_RegGetValueWDart? _regGetValueWFn;
+
+_RegGetValueWDart _loadRegGetValueW() {
+  return _regGetValueWFn ??= DynamicLibrary.open(
+    'advapi32.dll',
+  ).lookupFunction<_RegGetValueWNative, _RegGetValueWDart>('RegGetValueW');
+}
+
+String? _readWindowsRegistryString(String subKey, String valueName) {
+  if (!Platform.isWindows) {
+    return null;
+  }
+  final regGetValueW = _loadRegGetValueW();
+  final subKeyPtr = subKey.toNativeUtf16();
+  final valuePtr = valueName.toNativeUtf16();
+  final cbData = calloc<Uint32>();
+  try {
+    final queryStatus = regGetValueW(
+      _hkeyLocalMachine,
+      subKeyPtr,
+      valuePtr,
+      _rrfRtRegSz,
+      nullptr,
+      nullptr,
+      cbData,
+    );
+    final byteLen = cbData.value;
+    if (queryStatus != _errorSuccess || byteLen <= 0) {
+      return null;
+    }
+    final dataPtr = calloc<Uint8>(byteLen);
+    try {
+      final readStatus = regGetValueW(
+        _hkeyLocalMachine,
+        subKeyPtr,
+        valuePtr,
+        _rrfRtRegSz,
+        nullptr,
+        dataPtr.cast<Void>(),
+        cbData,
+      );
+      if (readStatus != _errorSuccess || cbData.value <= 0) {
+        return null;
+      }
+      final units = dataPtr.cast<Uint16>().asTypedList(cbData.value ~/ 2);
+      var end = units.length;
+      while (end > 0 && units[end - 1] == 0) {
+        end--;
+      }
+      final nulIndex = units.indexOf(0);
+      if (nulIndex >= 0 && nulIndex < end) {
+        end = nulIndex;
+      }
+      final value = String.fromCharCodes(units, 0, end).trim();
+      return value.isEmpty ? null : value;
+    } finally {
+      calloc.free(dataPtr);
+    }
+  } finally {
+    calloc.free(cbData);
+    calloc.free(valuePtr);
+    calloc.free(subKeyPtr);
+  }
+}
+
+int? _tryReadLocalMachineDword(String key, String value) {
+  try {
+    return rust_api.readLocalMachineDword(key: key, value: value);
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<int> _tryOsMajorVersion() async {
+  try {
+    return await rust_api.osMajorVersion();
+  } catch (_) {
+    return 0;
+  }
+}
+
+Map<String, String> _readLinuxOsRelease() {
+  final file = File('/etc/os-release');
+  if (!file.existsSync()) {
+    return const {};
+  }
+  final values = <String, String>{};
+  for (final rawLine in file.readAsLinesSync()) {
+    final line = rawLine.trim();
+    if (line.isEmpty || line.startsWith('#')) {
+      continue;
+    }
+    final eq = line.indexOf('=');
+    if (eq <= 0) {
+      continue;
+    }
+    final key = line.substring(0, eq).trim();
+    var value = line.substring(eq + 1).trim();
+    if (value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+            (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.substring(1, value.length - 1);
+    }
+    values[key] = value;
+  }
+  return values;
+}
+
+typedef DeviceMeta = ({String os, String verOs, String model});
 
 /// Sanitizes arbitrary OS/model strings to printable ASCII `0x20..0x7E` (`<= 64`
 /// chars). Falls back to [fallback] when empty or devoid of alphanumeric chars
@@ -66,15 +204,10 @@ String? readWindowsMachineGuidFromRegistry() {
     return null;
   }
   try {
-    final key = LOCAL_MACHINE.open(r'SOFTWARE\Microsoft\Cryptography');
-    try {
-      final guid = key.getString('MachineGuid')?.trim();
-      if (guid != null && guid.isNotEmpty) {
-        return guid;
-      }
-    } finally {
-      key.close();
-    }
+    return _readWindowsRegistryString(
+      r'SOFTWARE\Microsoft\Cryptography',
+      'MachineGuid',
+    );
   } catch (error) {
     commonPrint.log(
       'readWindowsMachineGuid error: $error',
@@ -105,8 +238,7 @@ class HwidManager {
   Future<String?> Function() androidIdReader = () async => app?.getAndroidId();
 
   @visibleForTesting
-  Future<BaseDeviceInfo> Function() deviceInfoReader =
-      () => DeviceInfoPlugin().deviceInfo;
+  Future<DeviceMeta> Function()? deviceMetaReaderOverride;
 
   @visibleForTesting
   void resetForTesting() {
@@ -114,7 +246,7 @@ class HwidManager {
     _pendingTask = null;
     windowsMachineGuidReader = readWindowsMachineGuidFromRegistry;
     androidIdReader = () async => app?.getAndroidId();
-    deviceInfoReader = () => DeviceInfoPlugin().deviceInfo;
+    deviceMetaReaderOverride = null;
   }
 
   Future<Map<String, String>> getHeaders() {
@@ -198,7 +330,9 @@ class HwidManager {
         onTimeout: () => false,
       );
       if (isInit) {
-        final existing = (await preferences.getString(_fallbackPrefKey))?.trim();
+        final existing = (await preferences.getString(
+          _fallbackPrefKey,
+        ))?.trim();
         if (existing != null && existing.isNotEmpty) {
           return (seed: existing, persisted: true);
         }
@@ -218,7 +352,7 @@ class HwidManager {
     ).join();
   }
 
-  Future<({String os, String verOs, String model})> _resolveDeviceMeta() async {
+  Future<DeviceMeta> _resolveDeviceMeta() async {
     final fallbackOs = switch (Platform.operatingSystem) {
       'windows' => 'Windows',
       'android' => 'Android',
@@ -234,52 +368,97 @@ class HwidManager {
       _ => 'Device',
     };
     try {
-      final info = await deviceInfoReader();
-      if (info is WindowsDeviceInfo) {
-        final ver =
-            '${info.majorVersion}.${info.minorVersion}.${info.buildNumber}';
+      if (deviceMetaReaderOverride case final reader?) {
+        final raw = await reader();
+        return (
+          os: sanitizeDeviceHeaderValue(raw.os, fallback: fallbackOs),
+          verOs: sanitizeDeviceHeaderValue(raw.verOs, fallback: '1.0'),
+          model: sanitizeDeviceHeaderValue(raw.model, fallback: fallbackModel),
+        );
+      }
+      if (Platform.isWindows) {
+        const currentVersionKey =
+            r'SOFTWARE\Microsoft\Windows NT\CurrentVersion';
+        final major = _tryReadLocalMachineDword(
+          currentVersionKey,
+          'CurrentMajorVersionNumber',
+        );
+        final minor = _tryReadLocalMachineDword(
+          currentVersionKey,
+          'CurrentMinorVersionNumber',
+        );
+        final build = _readWindowsRegistryString(
+          currentVersionKey,
+          'CurrentBuildNumber',
+        );
+        String ver;
+        if (major != null &&
+            minor != null &&
+            build != null &&
+            build.isNotEmpty) {
+          ver = '$major.$minor.$build';
+        } else {
+          final majorFallback = await _tryOsMajorVersion();
+          ver = majorFallback > 0
+              ? '$majorFallback.0'
+              : Platform.operatingSystemVersion;
+        }
         return (
           os: 'Windows',
           verOs: sanitizeDeviceHeaderValue(ver, fallback: '10.0'),
           model: sanitizeDeviceHeaderValue(
-            info.computerName,
+            Platform.localHostname,
             fallback: 'Windows PC',
           ),
         );
       }
-      if (info is AndroidDeviceInfo) {
-        final brand = info.manufacturer.trim();
-        final modelRaw = info.model.trim();
-        final combinedModel =
-            modelRaw.toLowerCase().startsWith(brand.toLowerCase())
-            ? modelRaw
-            : '$brand $modelRaw'.trim();
-        return (
-          os: 'Android',
-          verOs: sanitizeDeviceHeaderValue(
-            info.version.release,
-            fallback: '${info.version.sdkInt}',
-          ),
-          model: sanitizeDeviceHeaderValue(
-            combinedModel,
-            fallback: 'Android Device',
-          ),
-        );
+      if (Platform.isAndroid) {
+        final info = await app?.getDeviceInfo();
+        if (info != null) {
+          final brand = info.manufacturer.trim();
+          final modelRaw = info.model.trim();
+          final combinedModel =
+              brand.isNotEmpty &&
+                  modelRaw.toLowerCase().startsWith(brand.toLowerCase())
+              ? modelRaw
+              : '$brand $modelRaw'.trim();
+          return (
+            os: 'Android',
+            verOs: sanitizeDeviceHeaderValue(
+              info.release,
+              fallback: '${info.sdkInt}',
+            ),
+            model: sanitizeDeviceHeaderValue(
+              combinedModel,
+              fallback: 'Android Device',
+            ),
+          );
+        }
       }
-      if (info is MacOsDeviceInfo) {
-        final ver =
-            '${info.majorVersion}.${info.minorVersion}.${info.patchVersion}';
+      if (Platform.isMacOS) {
+        final major = await _tryOsMajorVersion();
+        final ver = major > 0 ? '$major.0' : Platform.operatingSystemVersion;
         return (
           os: 'macOS',
           verOs: sanitizeDeviceHeaderValue(ver, fallback: '14.0'),
-          model: sanitizeDeviceHeaderValue(info.model, fallback: 'Mac'),
+          model: sanitizeDeviceHeaderValue(
+            Platform.localHostname,
+            fallback: 'Mac',
+          ),
         );
       }
-      if (info is LinuxDeviceInfo) {
+      if (Platform.isLinux) {
+        final osRelease = _readLinuxOsRelease();
         return (
           os: 'Linux',
-          verOs: sanitizeDeviceHeaderValue(info.versionId, fallback: 'Linux'),
-          model: sanitizeDeviceHeaderValue(info.prettyName, fallback: 'Linux PC'),
+          verOs: sanitizeDeviceHeaderValue(
+            osRelease['VERSION_ID'],
+            fallback: 'Linux',
+          ),
+          model: sanitizeDeviceHeaderValue(
+            osRelease['PRETTY_NAME'],
+            fallback: 'Linux PC',
+          ),
         );
       }
     } catch (_) {}

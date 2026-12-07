@@ -26,6 +26,8 @@ object ServiceState {
 
     suspend fun handleVpnRevokeAction() = machine.handleVpnRevokeAction()
 
+    suspend fun handleVpnRefreshAction() = machine.handleVpnRefreshAction()
+
     suspend fun awaitRunTime(): Long = machine.awaitRunTime()
 
     fun requestStart(): Deferred<Boolean> = machine.requestStart()

@@ -54,19 +54,13 @@ void main() {
     await tester.pump();
   }
 
-  testWidgets('the switch lets the network proxy through this device', (
+  testWidgets('shows the local IP read-only without an Allow LAN toggle', (
     tester,
   ) async {
     await pumpCard(tester);
 
     expect(find.text('192.168.1.23'), findsOneWidget);
-    expect(find.text('Disabled'), findsOneWidget);
-
-    await tester.tap(find.byType(DashboardSwitch));
-    await tester.pump();
-
-    expect(container.read(patchClashConfigProvider).allowLan, isTrue);
-    expect(find.text('Port 7890'), findsOneWidget);
+    expect(find.byType(DashboardSwitch), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

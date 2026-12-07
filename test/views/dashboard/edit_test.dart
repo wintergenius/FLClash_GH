@@ -189,42 +189,19 @@ void main() {
     await teardown(tester);
   });
 
-  testWidgets('an edit keeps the cards only another platform shows', (
-    tester,
-  ) async {
-    seed(const [
-      DashboardWidget.currentOutbound,
-      DashboardWidget.networkTakeover,
-      DashboardWidget.networkSpeed,
-      DashboardWidget.profiles,
-    ]);
-    await pumpEditor(tester);
-
-    await tester.tap(find.byTooltip('Remove Network speed'));
-    await tester.pump();
-
-    expect(saved(), const [
-      DashboardWidget.currentOutbound,
-      DashboardWidget.networkTakeover,
-      DashboardWidget.profiles,
-    ]);
-
-    await teardown(tester);
-  });
-
   testWidgets('an added card first opens its room in view, then comes in', (
     tester,
   ) async {
     seed(const [
       DashboardWidget.currentOutbound,
-      DashboardWidget.outboundMode,
+      DashboardWidget.intranetIp,
       DashboardWidget.profiles,
       DashboardWidget.proxyGroups,
       DashboardWidget.serviceStatus,
     ]);
     await pumpEditor(tester, size: const Size(412, 700));
     final position = positionOf(tester);
-    position.jumpTo(position.maxScrollExtent - 330);
+    position.jumpTo(position.maxScrollExtent - 120);
     await tester.pump();
     final before = position.pixels;
     final speed = find.byType(NetworkSpeedCard);
@@ -381,7 +358,7 @@ void main() {
       'held and dragged with a mouse too', (tester) async {
     seed(const [
       DashboardWidget.currentOutbound,
-      DashboardWidget.networkTakeover,
+      DashboardWidget.networkSpeed,
       DashboardWidget.profiles,
     ]);
     await pumpEditor(
@@ -392,13 +369,14 @@ void main() {
 
     expect(find.byType(DashboardEditor), findsOneWidget);
     expect(find.byTooltip('Add VPN'), findsNothing);
+    expect(find.byTooltip('Add Traffic takeover'), findsNothing);
     final current = find.byType(CurrentOutboundCard);
     expect(tester.getSize(current).width, 560);
     expect(tester.getCenter(current).dx, closeTo(310, 0.01));
 
     final card = find.byType(ProfilesCard);
     final rise =
-        top(tester, card) - top(tester, find.byType(NetworkTakeoverCard)) - 10;
+        top(tester, card) - top(tester, find.byType(NetworkSpeedCard)) - 10;
     final gesture = await tester.startGesture(
       tester.getCenter(card),
       kind: PointerDeviceKind.mouse,
@@ -414,14 +392,14 @@ void main() {
     expect(saved(), const [
       DashboardWidget.currentOutbound,
       DashboardWidget.profiles,
-      DashboardWidget.networkTakeover,
+      DashboardWidget.networkSpeed,
     ]);
 
-    await tester.tap(find.byTooltip('Remove Traffic takeover'));
+    await tester.tap(find.byTooltip('Remove Network speed'));
     await settle(tester);
 
-    expect(saved(), isNot(contains(DashboardWidget.networkTakeover)));
-    expect(find.byTooltip('Add Traffic takeover'), findsOneWidget);
+    expect(saved(), isNot(contains(DashboardWidget.networkSpeed)));
+    expect(find.byTooltip('Add Network speed'), findsOneWidget);
 
     await teardown(tester);
   });
@@ -434,7 +412,8 @@ void main() {
 
     expect(find.byTooltip('Edit dashboard'), findsNothing);
     expect(find.byType(DashboardEditor), findsNothing);
-    expect(find.byType(OutboundModeBar), findsOneWidget);
+    expect(find.byType(SpeedCard), findsNWidgets(2));
+    expect(find.byType(IntranetIpCard), findsOneWidget);
 
     await teardown(tester);
   });

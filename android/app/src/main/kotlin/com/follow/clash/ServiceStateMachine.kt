@@ -37,6 +37,11 @@ private enum class StartOutcome {
     SUPERSEDED,
 }
 
+internal enum class StartFailure(val code: String) {
+    VPN_PERMISSION("vpn_permission"),
+    SERVICE("service"),
+}
+
 /**
  * Callers request a transition; the newest request always wins. No step assigns [runState]:
  * [publish] derives it from the latest intent, the transition in flight and what the host really
@@ -120,6 +125,41 @@ internal class ServiceStateMachine(private val host: ServiceStateHost) {
         handleStopAction()
     }
 
+    suspend fun handleVpnRefreshAction() {
+        var notifyRefreshed = false
+        var notifyFailed = false
+        transitionLock.withLock {
+            val token = arbiter.current()
+            if (!token.running || host.runtime?.vpn != true) {
+                return@withLock
+            }
+            // Refresh from the currently running options (ServiceConfig.vpnOptions) rather than
+            // sharedState.vpnOptions, which may already carry unconfirmed UI edits before restart.
+            val options = host.currentRunningVpnOptions() ?: return@withLock
+            if (!options.enable) {
+                return@withLock
+            }
+            val refreshed = try {
+                host.refreshVpnService(withLocalNetworkFallback(options))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                host.log("Unable to refresh VPN service: $error")
+                false
+            }
+            if (refreshed) {
+                notifyRefreshed = isCurrent(token) && host.runtime?.vpn == true
+            } else if (host.runtime == null) {
+                notifyFailed = arbiter.resetToStopped(token)
+                publish()
+            }
+        }
+        when {
+            notifyFailed -> host.notifyStopped(StartFailure.SERVICE)
+            notifyRefreshed -> host.notifyVpnRefreshed()
+        }
+    }
+
     fun requestStart(): Deferred<Boolean> {
         if (isStartedAs(sharedState.vpnOptions)) {
             return CompletableDeferred(true)
@@ -161,28 +201,26 @@ internal class ServiceStateMachine(private val host: ServiceStateHost) {
 
     private fun launchStart(request: RunRequest): Deferred<StartOutcome> {
         val result = CompletableDeferred<StartOutcome>()
-        val launch: (Boolean) -> Unit = { permitted ->
+        val launch: () -> Unit = {
             host.scope.launch {
-                result.complete(if (permitted) start(request) else abandon(request))
+                result.complete(start(request))
             }
         }
         val app = host.app()
-        if (app != null) {
-            app.requestNotificationPermission { permitted ->
-                if (permitted) {
-                    app.requestLocalNetworkPermission { launch(true) }
-                } else {
-                    launch(false)
-                }
-            }
+        if (app != null && needsLocalNetworkPermission(sharedState.vpnOptions)) {
+            app.requestLocalNetworkPermission { launch() }
         } else {
-            launch(true)
+            launch()
         }
         return result
     }
 
+    private fun needsLocalNetworkPermission(options: VpnOptions?): Boolean =
+        options != null && options.enable && options.stack in KERNEL_TCP_STACKS
+
     private fun applySharedState() {
         host.updateNotificationParams(notificationParams(sharedState))
+        host.updateMitm(sharedState.mitm)
     }
 
     private suspend fun setupCore(): Boolean {
@@ -214,44 +252,47 @@ internal class ServiceStateMachine(private val host: ServiceStateHost) {
     }
 
     private suspend fun start(request: RunRequest): StartOutcome {
-        val started = try {
+        val failure = try {
             startPreparationLock.withLock { runStart(request) }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             host.log("Unable to process service start request: $error")
-            false
+            StartFailure.SERVICE
         }
-        return if (started) StartOutcome.STARTED else abandon(request)
+        return if (failure == null) StartOutcome.STARTED else abandon(request, failure)
     }
 
-    private suspend fun abandon(request: RunRequest): StartOutcome {
+    private suspend fun abandon(request: RunRequest, failure: StartFailure? = null): StartOutcome {
         val dropped = arbiter.resetToStopped(request)
         reconcileStopped()
         if (!dropped) {
             return StartOutcome.SUPERSEDED
         }
-        host.notifyStopped()
+        host.notifyStopped(failure)
         return StartOutcome.FAILED
     }
 
-    private suspend fun runStart(request: RunRequest): Boolean {
+    /** Null once the service runs as asked; a request no longer current is never reported. */
+    private suspend fun runStart(request: RunRequest): StartFailure? {
         if (!isCurrent(request)) {
-            return false
+            return StartFailure.SERVICE
         }
-        val options = sharedState.vpnOptions ?: return false
+        val options = sharedState.vpnOptions ?: return StartFailure.SERVICE
         if (!prepareVpn(options)) {
             if (host.app() == null && isCurrent(request)) {
                 host.showToast(VPN_PERMISSION_MESSAGE)
             }
-            return false
+            return StartFailure.VPN_PERMISSION
         }
         return transitionLock.withLock {
             when {
-                !isCurrent(request) -> false
-                host.runtime?.vpn == options.enable -> true
+                !isCurrent(request) -> StartFailure.SERVICE
+                host.runtime?.vpn == options.enable -> null
                 else -> transitioning(RunState.STARTING) {
-                    host.startService(withLocalNetworkFallback(options)) && isCurrent(request)
+                    StartFailure.SERVICE.takeUnless {
+                        host.startService(withLocalNetworkFallback(options)) && isCurrent(request)
+                    }
                 }
             }
         }

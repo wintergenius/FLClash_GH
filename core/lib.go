@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,12 +50,11 @@ func (th *TunHandler) start(fd int, stack, address, dns, options string) bool {
 	th.mu.Lock()
 	th.initHook()
 	th.mu.Unlock()
+	socketProtection.activate(th.callbacks.Protect)
 
-	// t.Start runs outside th.mu on purpose. The hook is live from initHook
-	// onwards, and a socket opened anywhere inside Start reaches handleProtect
-	// on this very goroutine — an RLock taken while this one holds the write
-	// lock deadlocks the start outright. Nothing is lost by dropping it: both
-	// hooks return early until th.listener is set, which is below.
+	// t.Start runs outside th.mu on purpose: a socket opened anywhere inside
+	// Start reaches the hooks on this very goroutine, and the owner lookup's
+	// RLock would deadlock against a write lock held here.
 	tunListener := t.Start(fd, stack, address, dns, options)
 
 	th.mu.Lock()
@@ -76,24 +76,12 @@ func (th *TunHandler) close() {
 
 func (th *TunHandler) clear() {
 	th.removeHook()
+	socketProtection.deactivate()
 	if th.listener != nil {
 		_ = th.listener.Close()
 	}
 	th.callbacks = nil
 	th.listener = nil
-}
-
-// A refused protect never fails the dial: mihomo's tunnel retries a failed
-// dial ten times, and Android refuses only after the VPN was revoked, when the
-// routes are gone and an unprotected socket takes the default network.
-func (th *TunHandler) handleProtect(fd int) {
-	th.mu.RLock()
-	defer th.mu.RUnlock()
-
-	if th.listener == nil || th.callbacks == nil {
-		return
-	}
-	th.callbacks.Protect(fd)
 }
 
 func (th *TunHandler) handleResolveProcess(source, target net.Addr) (int, string) {
@@ -125,22 +113,27 @@ func (th *TunHandler) handleResolveProcess(source, target net.Addr) (int, string
 var (
 	installHooksOnce sync.Once
 	activeTunHandler atomic.Pointer[TunHandler]
+	socketProtection = newSocketProtector()
 )
+
+// Set from load on, so no socket escapes it; mihomo then ignores
+// interface-name, routing-mark and tfo, as it always has under CMFA.
+// A refused protect never fails the dial: the socket waits for the next VPN.
+func init() {
+	// Mild GC target on Android reduces Go heap doubling under memory pressure
+	// without introducing a hard GOMEMLIMIT GC-thrash cliff.
+	debug.SetGCPercent(50)
+	dialer.DefaultSocketHook = func(network, address string, conn syscall.RawConn) error {
+		if platform.ShouldBlockConnection() {
+			return errBlocked
+		}
+		socketProtection.guard(conn)
+		return nil
+	}
+}
 
 func installHooks() {
 	installHooksOnce.Do(func() {
-		dialer.DefaultSocketHook = func(network, address string, conn syscall.RawConn) error {
-			if platform.ShouldBlockConnection() {
-				return errBlocked
-			}
-			th := activeTunHandler.Load()
-			if th == nil {
-				return nil
-			}
-			return conn.Control(func(fd uintptr) {
-				th.handleProtect(int(fd))
-			})
-		}
 		process.DefaultPackageNameResolver = func(metadata *constant.Metadata) (string, error) {
 			th := activeTunHandler.Load()
 			if th == nil {
@@ -216,6 +209,10 @@ func handleStartTun(callbacks TunCallbacks, fd int, stack, address, dns, options
 var (
 	dnsUpdateMu  sync.Mutex
 	dnsUpdateSeq atomic.Uint64
+
+	networkEventMu  sync.Mutex
+	networkEventSeq atomic.Uint64
+	tunRunning      atomic.Bool
 )
 
 func handleUpdateDns(value string) {
@@ -261,14 +258,19 @@ func InvokeMethod(data string, reply func([]byte)) {
 
 func StartTun(callbacks TunCallbacks, fd int, stack, address, dns, options string) bool {
 	defer recoverExport("startTun")
+	networkEventSeq.Add(1)
+	networkEventMu.Lock()
+	defer networkEventMu.Unlock()
 	started := handleStartTun(callbacks, fd, stack, address, dns, options)
 	if !started {
+		tunRunning.Store(false)
 		return false
 	}
-	// Outbounds opened during pre-VPN delay checks were created before tunHandler
-	// existed, so their UDP sockets bypassed VpnService.protect(fd) and would
-	// loop into tun0 once routes are installed. Rebind them under the active hook.
-	tunnel.ResetWireGuardBinds()
+	tunRunning.Store(true)
+	// Rebind initialized outbounds under the now-active socketProtection hook
+	// (0 wire packets when activeConns == 0). Recovers from Stop -> Roam -> Start,
+	// pre-VPN Test Delay connected UDP sockets, and OEM sk_dst_cache stickiness.
+	tunnel.ResetOutboundsNetwork()
 	if !isRunning.Load() {
 		handleStartListener()
 	} else {
@@ -353,14 +355,27 @@ func deliverEvent(data []byte) {
 
 func StopTun() {
 	defer recoverExport("stopTun")
+	networkEventSeq.Add(1)
+	networkEventMu.Lock()
+	defer networkEventMu.Unlock()
+	tunRunning.Store(false)
 	handleStopTun()
 	if isRunning.Load() {
+		// handleStopListener() calls handleNetworkLost() after releasing configMu.
 		handleStopListener()
+	} else {
+		// Close stateful outbound binds synchronously even when listeners were
+		// already stopped so WireGuard/AmneziaWG leaves zero open UDP sockets
+		// while VPN is stopped and never races with a subsequent StartTun().
+		handleNetworkLost()
 	}
 }
 
 func StartListener() {
 	defer recoverExport("startListener")
+	networkEventSeq.Add(1)
+	networkEventMu.Lock()
+	defer networkEventMu.Unlock()
 	if !isRunning.Load() {
 		handleStartListener()
 	}
@@ -368,8 +383,14 @@ func StartListener() {
 
 func StopListener() {
 	defer recoverExport("stopListener")
+	networkEventSeq.Add(1)
+	networkEventMu.Lock()
+	defer networkEventMu.Unlock()
 	if isRunning.Load() {
+		// handleStopListener() calls handleNetworkLost() after releasing configMu.
 		handleStopListener()
+	} else if !tunRunning.Load() {
+		handleNetworkLost()
 	}
 }
 
@@ -399,5 +420,34 @@ func UpdateDns(value string) {
 
 func ResetNetwork() {
 	defer recoverExport("resetNetwork")
-	safeGo("resetNetwork", handleResetNetwork)
+	seq := networkEventSeq.Add(1)
+	safeGo("resetNetwork", func() {
+		runNetworkReset(seq)
+	})
+}
+
+func runNetworkReset(seq uint64) {
+	networkEventMu.Lock()
+	defer networkEventMu.Unlock()
+	if seq != networkEventSeq.Load() || (!tunRunning.Load() && !isRunning.Load()) {
+		return
+	}
+	handleResetNetwork()
+}
+
+func NetworkLost() {
+	defer recoverExport("networkLost")
+	seq := networkEventSeq.Add(1)
+	safeGo("networkLost", func() {
+		runNetworkLost(seq)
+	})
+}
+
+func runNetworkLost(seq uint64) {
+	networkEventMu.Lock()
+	defer networkEventMu.Unlock()
+	if seq != networkEventSeq.Load() {
+		return
+	}
+	handleNetworkLost()
 }

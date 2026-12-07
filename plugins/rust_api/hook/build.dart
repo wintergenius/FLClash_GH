@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:code_assets/code_assets.dart';
 import 'package:flutter_rust_bridge_hooks/flutter_rust_bridge_hooks.dart';
+import 'package:setup_hooks/setup_hooks.dart';
 
 void main(List<String> args) async {
   await build(args, (input, output) async {
@@ -10,10 +11,24 @@ void main(List<String> args) async {
       return;
     }
     await FlutterRustBridgeNativeAssetsBuilder(
-      cratePath: 'rust',
-      extraCargoEnvironmentVariables: _bindgenEnvironment(input),
+      cratePath: _cratePath,
+      extraCargoEnvironmentVariables: {
+        ..._bindgenEnvironment(input),
+        ..._trimmedPathEnvironment(input),
+      },
     ).run(input: input, output: output);
   });
+}
+
+const _cratePath = 'rust';
+
+Map<String, String> _trimmedPathEnvironment(BuildInput input) {
+  if (!input.config.buildCodeAssets) return const {};
+  return trimmedPathEnvironment(
+    checkoutDir: Directory.fromUri(input.packageRoot.resolve('../..')).path,
+    toolchainDir: Directory.fromUri(input.packageRoot.resolve(_cratePath)).path,
+    targetTriple: rustTargetTriple(input.config.code),
+  );
 }
 
 // rquickjs runs bindgen on Android, which must load libclang; Linux NDKs before
@@ -72,7 +87,9 @@ Directory? _findWindowsHostLibclang() {
     r'C:\Program Files\LLVM\bin',
     r'C:\Program Files (x86)\LLVM\bin',
     ..._visualStudioLlvmDirs(),
-    ...(Platform.environment['PATH'] ?? '').split(';').where((e) => e.isNotEmpty),
+    ...(Platform.environment['PATH'] ?? '')
+        .split(';')
+        .where((e) => e.isNotEmpty),
   ];
   for (final candidate in candidates) {
     final dir = FileSystemEntity.isFileSync(candidate)

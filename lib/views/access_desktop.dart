@@ -1,5 +1,6 @@
 import 'package:file_picker/file_picker.dart' as fp;
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/core/desktop/model.dart' show CoreProcessOwner;
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
@@ -79,6 +80,14 @@ class _AccessDesktopViewState extends ConsumerState<AccessDesktopView> {
       }
       _update((props) => props.copyWith(enable: true));
       await _save();
+    } catch (error) {
+      commonPrint.log(
+        'access_desktop authorizeTun failed: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+      if (mounted) {
+        dialogs.showBanner(_strings.tunDeclined, level: BannerLevel.warning);
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -96,8 +105,9 @@ class _AccessDesktopViewState extends ConsumerState<AccessDesktopView> {
     }
   }
 
-  /// Applies the current lists by restarting the Core process, not by
-  /// hot-reloading the config.
+  /// Hot-reloads the current per-app split lists into the running Core and
+  /// resets open connections so apps reconnect under the new rules without
+  /// tearing down the WinTUN interface.
   Future<void> _save() async {
     if (_saving) {
       return;
@@ -107,8 +117,18 @@ class _AccessDesktopViewState extends ConsumerState<AccessDesktopView> {
     });
     try {
       final applied = await ref
-          .read(coreActionProvider.notifier)
-          .restartCore();
+          .read(setupActionProvider.notifier)
+          .applyProfile(force: true);
+      if (applied) {
+        try {
+          await ref.read(coreActionProvider.notifier).closeConnections();
+        } catch (error) {
+          commonPrint.log(
+            'access_desktop closeConnections failed: ${compactError(error)}',
+            logLevel: LogLevel.warning,
+          );
+        }
+      }
       if (!mounted) {
         return;
       }
@@ -371,6 +391,14 @@ class _AccessDesktopViewState extends ConsumerState<AccessDesktopView> {
     final tunEnabled = ref.watch(
       patchClashConfigProvider.select((state) => state.tun.enable),
     );
+    final tunAuthorized = ref.watch(
+      authorizedTunEnableProvider.select(
+        (state) => state == TunAuthorizationState.authorized,
+      ),
+    );
+    final runningUnderHelper =
+        !system.hasHelperService ||
+        ref.watch(coreProcessOwnerProvider) == CoreProcessOwner.helper;
     final strings = _strings;
     return PopGuard(
       onPop: _dirty
@@ -404,7 +432,10 @@ class _AccessDesktopViewState extends ConsumerState<AccessDesktopView> {
                   value: props.enable,
                   onChanged: _authorizing ? null : _handleEnable,
                 ),
-                _buildStatus(props: props, tunEnabled: tunEnabled),
+                _buildStatus(
+                  props: props,
+                  tunEnabled: tunEnabled && tunAuthorized && runningUnderHelper,
+                ),
               ],
             ),
             _buildSection(
@@ -579,7 +610,8 @@ class AccessDesktopStrings {
     'Choose which programs use the tunnel',
     'Выбор программ, которые идут через туннель',
   );
-  String get enable => _t('Enable per-app tunneling', 'Включить сплит по приложениям');
+  String get enable =>
+      _t('Enable per-app tunneling', 'Включить сплит по приложениям');
   String get enableDesc => _t(
     'Requires TUN mode; administrator rights are requested once',
     'Нужен режим TUN; права администратора запрашиваются один раз',
@@ -593,8 +625,8 @@ class AccessDesktopStrings {
     'Выключено: весь трафик идёт по правилам профиля',
   );
   String get tunOff => _t(
-    'TUN is off, the lists are not applied until it is on',
-    'TUN выключен, списки не применяются, пока он не включён',
+    'TUN permission is pending; start the VPN or toggle the switch above to grant administrator rights',
+    'Ожидается разрешение для TUN: запустите VPN или переключите тумблер выше, чтобы выдать права администратора',
   );
   String get effectiveAllow => _t(
     'Only the tunneled applications use the tunnel, everything else goes direct.',
@@ -635,11 +667,11 @@ class AccessDesktopStrings {
   String get save => _t('Save', 'Сохранить');
   String get unsaved => _t(
     'Changes are not applied yet: press Save. The rules are reloaded with '
-    'the tunnel up (nothing leaks) and open connections are reset so that '
-    'applications reconnect under the new rules.',
+        'the tunnel up (nothing leaks) and open connections are reset so that '
+        'applications reconnect under the new rules.',
     'Изменения ещё не применены: нажми «Сохранить». Правила перезагрузятся '
-    'при поднятом туннеле (утечки нет), открытые соединения сбросятся, '
-    'чтобы приложения переподключились уже по новым правилам.',
+        'при поднятом туннеле (утечки нет), открытые соединения сбросятся, '
+        'чтобы приложения переподключились уже по новым правилам.',
   );
   String get applied => _t(
     'Per-app rules applied, open connections reset',
@@ -655,11 +687,11 @@ class AccessDesktopStrings {
   );
   String get entryHelp => _t(
     'A name matches the process name, .exe is optional. A path with slashes '
-    'matches that executable, or every executable under the folder. '
-    'Processes of other users or elevated ones can be added by name.',
+        'matches that executable, or every executable under the folder. '
+        'Processes of other users or elevated ones can be added by name.',
     'Имя сравнивается с именем процесса, .exe можно не писать. Путь со '
-    'слэшами — этот exe или все exe внутри папки. Процессы других '
-    'пользователей и запущенные от администратора добавляются по имени.',
+        'слэшами — этот exe или все exe внутри папки. Процессы других '
+        'пользователей и запущенные от администратора добавляются по имени.',
   );
   String get search => _t('Search', 'Поиск');
   String get pathUnavailable => _t('path unavailable', 'путь недоступен');

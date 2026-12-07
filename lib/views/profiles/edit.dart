@@ -30,7 +30,6 @@ class EditProfileView extends ConsumerStatefulWidget {
 class _EditProfileViewState extends ConsumerState<EditProfileView> {
   late final TextEditingController _labelController;
   late final TextEditingController _urlController;
-  late final TextEditingController _ageSecretKeyController;
   late final TextEditingController _autoUpdateDurationController;
   late bool _autoUpdate;
   Uint8List? _editedData;
@@ -44,9 +43,6 @@ class _EditProfileViewState extends ConsumerState<EditProfileView> {
     super.initState();
     _labelController = TextEditingController(text: widget.profile.label);
     _urlController = TextEditingController(text: widget.profile.url);
-    _ageSecretKeyController = TextEditingController(
-      text: widget.profile.ageSecretKey,
-    );
     _autoUpdate = widget.profile.autoUpdate;
     _autoUpdateDurationController = TextEditingController(
       text: widget.profile.autoUpdateDuration.inMinutes.toString(),
@@ -129,7 +125,6 @@ class _EditProfileViewState extends ConsumerState<EditProfileView> {
     final interval = int.tryParse(_autoUpdateDurationController.text);
     var profile = current.copyWith(
       url: _urlController.text,
-      ageSecretKey: _ageSecretKeyController.text.trim(),
       label: _labelController.text,
       autoUpdate: _autoUpdate,
       autoUpdateDuration: interval != null && interval > 0
@@ -138,9 +133,7 @@ class _EditProfileViewState extends ConsumerState<EditProfileView> {
     );
     final profilesAction = ref.read(profilesActionProvider.notifier);
     final appLocalizations = context.appLocalizations;
-    final hasUpdate =
-        current.url != profile.url ||
-        current.ageSecretKey != profile.ageSecretKey;
+    final hasUpdate = current.url != profile.url;
     if (_fileData != null) {
       if (profile.type == ProfileType.url && _autoUpdate) {
         final res = await dialogs.showMessage(
@@ -240,7 +233,7 @@ class _EditProfileViewState extends ConsumerState<EditProfileView> {
         return false;
       },
     );
-    final data = await BaseNavigator.push<Uint8List>(context, editorPage);
+    final data = await pushNestedPage<Uint8List>(context, editorPage);
     if (data == null || !mounted) {
       return;
     }
@@ -289,7 +282,6 @@ class _EditProfileViewState extends ConsumerState<EditProfileView> {
   void dispose() {
     _labelController.dispose();
     _urlController.dispose();
-    _ageSecretKeyController.dispose();
     _fileInfoNotifier.dispose();
     _autoUpdateDurationController.dispose();
     super.dispose();
@@ -315,7 +307,6 @@ class _EditProfileViewState extends ConsumerState<EditProfileView> {
               invalid: issue?.field == _ProfileField.url,
               onChanged: _handleChanged,
             ),
-          _AgeSecretKeyField(controller: _ageSecretKeyController),
         ],
       ),
       if (isUrl)
@@ -363,7 +354,7 @@ class _EditProfileViewState extends ConsumerState<EditProfileView> {
             ),
             body: Builder(
               builder: (context) => ListView(
-                padding: const EdgeInsets.symmetric(horizontal: 16).copyWith(
+                padding: context.listInsets.page().copyWith(
                   top: context.sectionsTopPadding,
                   bottom: context.bottomInset + 16,
                 ),
@@ -469,25 +460,6 @@ class _ProfileUrlField extends StatelessWidget {
   }
 }
 
-class _AgeSecretKeyField extends StatelessWidget {
-  const _AgeSecretKeyField({required this.controller});
-
-  final TextEditingController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    final appLocalizations = context.appLocalizations;
-    return FormRow(
-      title: appLocalizations.ageSecretKey,
-      trailing: FormRowSecretTextField(
-        controller: controller,
-        hintText: appLocalizations.optional,
-        textInputAction: TextInputAction.next,
-      ),
-    );
-  }
-}
-
 class _AutoUpdateIntervalField extends StatelessWidget {
   const _AutoUpdateIntervalField({
     required this.controller,
@@ -580,7 +552,9 @@ class _ProfileFileItem extends StatelessWidget {
               : ContextMenuRegion(
                   menuItems: _menuItems(context),
                   child: DecorationListItem(
-                    contentPadding: const EdgeInsets.only(left: 16),
+                    contentPadding: EdgeInsetsDirectional.only(
+                      start: context.listInsets.leading,
+                    ),
                     title: Text(appLocalizations.profile),
                     subtitle: _buildSubtitle(context, fileInfo),
                     trailing: Row(

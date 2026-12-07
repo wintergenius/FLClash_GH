@@ -17,9 +17,6 @@ object GlobalState : CoroutineScope by CoroutineScope(SupervisorJob() + Dispatch
     val packageName: String
         get() = application.packageName
 
-    val receiveBroadcastPermission: String
-        get() = "$packageName.permission.RECEIVE_BROADCASTS"
-
     val application: Application
         get() = checkNotNull(appInstance) { "GlobalState is not initialized" }
 

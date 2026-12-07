@@ -2,6 +2,17 @@ part of '../action.dart';
 
 enum _SetupTaskResult { completed, handoffToCoreRestart, failed }
 
+enum TunAuthorizationResult {
+  /// TUN is already authorized (or not required on this platform / in safe mode).
+  ready,
+
+  /// Elevation just succeeded; caller must restart Core to launch it elevated.
+  needsCoreRestart,
+
+  /// Elevation failed or was declined; retryable with tun.enable preserved.
+  failed,
+}
+
 typedef _SetupInputs = (
   SetupState,
   PatchClashConfig,
@@ -22,14 +33,27 @@ class _RunRequest {
 
   /// Adopts a run the Android service has, config and groups alike.
   final bool resume;
+  final bool allowCoreRestart;
   final DateTime? previousStartTime;
 
   const _RunRequest({
     required this.running,
     required this.initialize,
     required this.resume,
+    required this.allowCoreRestart,
     required this.previousStartTime,
   });
+}
+
+const _closestBeats = Duration(milliseconds: 500);
+
+int _nextRunTime(int? shown, Duration elapsed) {
+  final rounded = (elapsed.inMilliseconds / 1000).round() * 1000;
+  if (shown == null) {
+    return rounded;
+  }
+  final next = shown + 1000;
+  return (next - elapsed.inMilliseconds).abs() > 1000 ? rounded : next;
 }
 
 @Riverpod(keepAlive: true)
@@ -40,12 +64,15 @@ class SetupAction extends _$SetupAction {
   final _setupScheduler = SerialTaskScheduler();
   final _listenerScheduler = SerialTaskScheduler();
   _RunRequest? _latestRunRequest;
+  Future<void>? _initialRun;
   DateTime? _startTime;
+  DateTime? _runTimeMovedAt;
+  var _resumeOnRestart = false;
+  var _justAuthorizedForRestart = false;
+  ({String digest, Set<String> names})? _outboundNames;
   _SetupInputs? _appliedInputs;
   var _lastPushDuration = Duration.zero;
   var _pendingForceApply = false;
-
-  bool get _isRunning => _startTime != null && _startTime!.isBeforeNow;
 
   @override
   void build() {
@@ -78,7 +105,9 @@ class SetupAction extends _$SetupAction {
     ref.read(delayDataSourceProvider.notifier).value = {};
     final setupResult = applyProfile(force: true);
     ref.read(logsProvider.notifier).value = FixedList(maxLogsLength);
-    ref.read(requestsProvider.notifier).value = FixedList(maxRequestsLength);
+    ref.read(requestsProvider.notifier).value = ConnectionLog(
+      maxRequestsLength,
+    );
     ref.read(dnsQueriesProvider.notifier).value = FixedList(
       maxDnsQueriesLength,
     );
@@ -127,29 +156,58 @@ class SetupAction extends _$SetupAction {
     _runtimeTimer = null;
   }
 
+  // The runtime waits for its tick's traffic, so both redraw in one frame.
   void _refreshRunningState() {
-    _updateRunTime();
-    unawaited(ref.read(commonActionProvider.notifier).updateTraffic());
+    unawaited(
+      ref
+          .read(commonActionProvider.notifier)
+          .updateTraffic()
+          .whenComplete(_updateRunTime),
+    );
   }
 
   void _updateRunTime() {
     final startTime = _startTime;
-    ref.read(runTimeProvider.notifier).value = startTime == null
-        ? null
-        : DateTime.now().millisecondsSinceEpoch -
-              startTime.millisecondsSinceEpoch;
+    final runTime = ref.read(runTimeProvider.notifier);
+    if (startTime == null) {
+      _runTimeMovedAt = null;
+      runTime.value = null;
+      return;
+    }
+    final now = DateTime.now();
+    final movedAt = _runTimeMovedAt;
+    // Starting sets it just before the first tick's read returns.
+    if (movedAt != null && now.difference(movedAt) < _closestBeats) {
+      return;
+    }
+    _runTimeMovedAt = now;
+    runTime.value = _nextRunTime(runTime.value, now.difference(startTime));
   }
 
   @protected
   Future<DateTime?> serviceStartTime() async => service?.getRunTime();
 
   Future<void> initStatus() async {
-    if (!globalState.needInitStatus) {
+    if (_initialRun == null) {
+      await _restoreStatus();
+    }
+    Future<void>? joined;
+    while (!identical(joined, _initialRun)) {
+      joined = _initialRun;
+      await joined;
+    }
+  }
+
+  Future<void> _restoreStatus() async {
+    final startTime = await serviceStartTime();
+    final running = startTime?.isBeforeNow ?? false;
+    final digest = running ? await preferences.getAppliedConfigMd5() : null;
+    if (_initialRun != null) {
       return;
     }
-    _startTime = await serviceStartTime();
-    if (_isRunning) {
-      globalState.lastConfigMd5 = await preferences.getAppliedConfigMd5();
+    _startTime = startTime;
+    if (running) {
+      globalState.lastConfigMd5 = digest;
       await _run(true, initialize: true, resume: true);
     } else if (ref.read(appSettingProvider).autoRun) {
       await setRunning(true, initialize: true);
@@ -158,33 +216,145 @@ class SetupAction extends _$SetupAction {
     }
   }
 
-  Future<bool> setRunning(bool running, {bool initialize = false}) {
+  bool get wantsRunning => ref.read(isStartProvider) || _resumeOnRestart;
+
+  /// The lost session gets no stop; work begun for the old run stops counting.
+  /// Also forgets cached TUN elevation so a crashed Helper is re-probed /
+  /// re-authorized before resuming or on the next Start click.
+  void onCoreLost() {
+    if (ref.mounted) {
+      ref.read(coreProcessOwnerProvider.notifier).value = null;
+    }
+    _forgetTunAuthorization();
+    if (_startTime == null) {
+      return;
+    }
+    _resumeOnRestart = true;
+    _latestRunRequest = null;
+    _setLocalRunning(false);
+    ref.read(runningVpnOptionsProvider.notifier).value = null;
+  }
+
+  void resumeOnRestart() {
+    _resumeOnRestart = true;
+  }
+
+  Future<bool> setRunning(
+    bool running, {
+    bool initialize = false,
+    bool allowCoreRestart = true,
+  }) {
     if (running && !initialize && !ref.read(initProvider)) {
       return Future.value(true);
     }
-    return _run(running, initialize: running && initialize);
+    return _run(
+      running,
+      initialize: running && initialize,
+      allowCoreRestart: allowCoreRestart,
+    );
   }
 
   Future<bool> _run(
     bool running, {
     required bool initialize,
     bool resume = false,
+    bool allowCoreRestart = true,
   }) {
     final request = _RunRequest(
       running: running,
       initialize: initialize,
       resume: resume,
+      allowCoreRestart: allowCoreRestart,
       previousStartTime: _startTime,
     );
     _latestRunRequest = request;
+    _resumeOnRestart = false;
     _setLocalRunning(running);
-    if (request.initialize) {
-      globalState.needInitStatus = false;
+    final task = running ? _start(request) : _stop(request);
+    if (initialize || _initialRun != null && !ref.read(initProvider)) {
+      // The caller reports the outcome. Bootstrap waits for the transition to settle.
+      _initialRun = task.then<void>((_) {}, onError: (Object _) {});
     }
-    return running ? _start(request) : _stop(request);
+    return task;
   }
 
+  bool get isRunningUnderHelper =>
+      !requiresHelperForTun ||
+      ref.read(coreProcessOwnerProvider) == CoreProcessOwner.helper;
+
+  bool get _needsTunAuthorization =>
+      isDesktopPlatform &&
+      ref.read(patchClashConfigProvider).tun.enable &&
+      !ref.read(safeModeProvider) &&
+      (ref.read(authorizedTunEnableProvider) !=
+              TunAuthorizationState.authorized ||
+          !isRunningUnderHelper);
+
   Future<bool> _start(_RunRequest request) async {
+    if (_needsTunAuthorization && !ref.read(suspendProvider)) {
+      final TunAuthorizationResult tunAuth;
+      try {
+        tunAuth = await ensureTunAuthorizedForStart();
+      } catch (error) {
+        _rollbackRunning(request);
+        if (request.initialize) {
+          if (_isCurrent(request)) {
+            dialogs.showBanner(
+              userFacingErrorMessage(error, currentAppLocalizations),
+              level: BannerLevel.error,
+            );
+            await globalState.safeRun(() => applyProfile(force: true));
+          }
+          return false;
+        }
+        rethrow;
+      }
+      if (!_isCurrent(request)) {
+        if (tunAuth == TunAuthorizationResult.needsCoreRestart &&
+            request.allowCoreRestart) {
+          unawaited(globalState.safeRun(_restartCoreAfterAuthorization));
+        }
+        return false;
+      }
+      switch (tunAuth) {
+        case TunAuthorizationResult.ready:
+          break;
+        case TunAuthorizationResult.needsCoreRestart:
+          if (!request.allowCoreRestart) {
+            _rollbackRunning(request);
+            dialogs.showBanner(
+              currentAppLocalizations.tunAuthorizationFailed,
+              level: BannerLevel.error,
+            );
+            if (request.initialize) {
+              await globalState.safeRun(() => applyProfile(force: true));
+            }
+            return false;
+          }
+          _resumeOnRestart = true;
+          try {
+            final restarted = await _restartCoreAfterAuthorization();
+            if (!restarted && _isCurrent(request)) {
+              _resumeOnRestart = false;
+              _rollbackRunning(request);
+            }
+            return restarted;
+          } catch (_) {
+            if (_isCurrent(request)) {
+              _resumeOnRestart = false;
+              _rollbackRunning(request);
+            }
+            rethrow;
+          }
+        case TunAuthorizationResult.failed:
+          _rollbackRunning(request);
+          if (request.initialize) {
+            await globalState.safeRun(() => applyProfile(force: true));
+          }
+          return false;
+      }
+    }
+
     if (request.initialize) {
       var applied = false;
       try {
@@ -192,8 +362,13 @@ class SetupAction extends _$SetupAction {
           force: !request.resume,
           preloadInvoke: () => _startCoreRunning(request),
         );
-      } catch (_) {
-        applied = false;
+      } catch (error) {
+        if (_isCurrent(request)) {
+          dialogs.showBanner(
+            userFacingErrorMessage(error, currentAppLocalizations),
+            level: BannerLevel.error,
+          );
+        }
       }
       if (!applied && _isCurrent(request)) {
         await globalState.safeRun(() => setRunning(false));
@@ -285,8 +460,13 @@ class SetupAction extends _$SetupAction {
         if (!ref.read(isStartProvider) || ref.read(safeModeProvider)) {
           return;
         }
+        final resuming = !ref.read(suspendProvider);
+        if (resuming && _needsTunAuthorization) {
+          unawaited(globalState.safeRun(() => setRunning(true)));
+          return;
+        }
         try {
-          await _setListening(!ref.read(suspendProvider));
+          await _setListening(resuming);
         } catch (error) {
           if (!_isUnanswered(error)) {
             rethrow;
@@ -332,15 +512,10 @@ class SetupAction extends _$SetupAction {
   Future<void> updateConfig() async {
     await globalState.safeRun(() async {
       final patchConfig = ref.read(patchClashConfigProvider);
-      final shouldContinueSetup = await requestAdmin(patchConfig.tun.enable);
-      if (!shouldContinueSetup) {
-        await _restartCoreAfterAuthorization();
-        return;
-      }
-      final networkSetting = ref.read(networkSettingProvider);
+      await probeTunAuthorization();
       await _core.updateConfig(
         _effectivePatchConfig(patchConfig).toUpdateParams(
-          authentication: networkSetting.authentication.credentials,
+          authentication: ref.read(effectiveProxyCredentialsProvider),
           options: ref.read(coreOptionsProvider),
         ),
       );
@@ -375,14 +550,7 @@ class SetupAction extends _$SetupAction {
   }
 
   void changeMode(Mode mode) {
-    ref
-        .read(patchClashConfigProvider.notifier)
-        .update((state) => state.copyWith(mode: mode));
-    if (mode == Mode.global) {
-      ref
-          .read(proxiesActionProvider.notifier)
-          .updateCurrentGroupName(GroupName.GLOBAL.name);
-    }
+    // Outbound mode is locked to Mode.rule in FlClash GH.
   }
 
   /// For leaving an editor: a profile whose inputs match the config the Core
@@ -397,9 +565,7 @@ class SetupAction extends _$SetupAction {
 
   void applyIfGlobalRulesUsed() {
     final profile = ref.read(currentProfileProvider);
-    if (profile == null ||
-        profile.type == ProfileType.custom ||
-        profile.extendType != ExtendType.standard) {
+    if (profile == null || profile.type == ProfileType.custom) {
       return;
     }
     applyProfileDebounce(silence: true);
@@ -469,13 +635,110 @@ class SetupAction extends _$SetupAction {
   }
 
   Future<bool> _restartCoreAfterAuthorization() async {
+    _justAuthorizedForRestart = true;
     try {
-      return await ref.read(coreActionProvider.notifier).restartCore();
+      return await ref
+          .read(coreActionProvider.notifier)
+          .restartCore(forceRelaunch: true);
     } catch (_) {
-      ref.read(authorizedTunEnableProvider.notifier).value =
-          TunAuthorizationState.none;
+      _forgetTunAuthorization();
       rethrow;
+    } finally {
+      _justAuthorizedForRestart = false;
     }
+  }
+
+  /// Re-verifies live elevation before a restart (so a stopped/crashed Helper
+  /// cannot pass through as stale `authorized`), then probes silently when
+  /// stopped or prompts elevation once when a run is about to resume. Returns
+  /// whether elevation was granted just now.
+  Future<bool> _authorizeTunBeforeRestart() async {
+    final justAuthorized = _justAuthorizedForRestart;
+    _justAuthorizedForRestart = false;
+    if (justAuthorized) {
+      if (ref.mounted &&
+          isDesktopPlatform &&
+          !ref.read(safeModeProvider) &&
+          ref.read(authorizedTunEnableProvider) == TunAuthorizationState.none) {
+        ref.read(authorizedTunEnableProvider.notifier).value =
+            TunAuthorizationState.authorized;
+      }
+      return true;
+    }
+    if (isDesktopPlatform &&
+        ref.read(patchClashConfigProvider).tun.enable &&
+        !ref.read(safeModeProvider) &&
+        ref.read(authorizedTunEnableProvider) ==
+            TunAuthorizationState.authorized) {
+      final live = await probeCoreAuthorization();
+      if (!ref.mounted) {
+        return false;
+      }
+      if (!live) {
+        _forgetTunAuthorization();
+      }
+    }
+    if (!wantsRunning) {
+      await probeTunAuthorization();
+      return false;
+    }
+    final result = await ensureTunAuthorizedForStart();
+    if (result == TunAuthorizationResult.failed) {
+      _resumeOnRestart = false;
+      if (_startTime != null) {
+        _setLocalRunning(false);
+      }
+      return false;
+    }
+    return result == TunAuthorizationResult.needsCoreRestart;
+  }
+
+  /// Called by [CoreAction] when a Core lifecycle start/restart lands on an
+  /// unelevated `Direct` Core process on a platform that requires the Helper
+  /// service for TUN.
+  void _forgetUnelevatedDirectAuthorization() {
+    if (!isDesktopPlatform ||
+        !requiresHelperForTun ||
+        ref.read(safeModeProvider)) {
+      return;
+    }
+    _forgetTunAuthorization();
+  }
+
+  /// Called by [CoreAction._runRestartWorker] after a restart fell back to an
+  /// unelevated `Direct` Core while a TUN run was waiting to resume. Aborts
+  /// the resume cleanly (without looping back into restartCore), keeps
+  /// `tun.enable = true` so the next Start click retries UAC, and applies the
+  /// profile to the running Core with effective `tun.enable = false`.
+  Future<bool> _abortResumeIfUnelevatedDirect() async {
+    if (!isDesktopPlatform ||
+        !requiresHelperForTun ||
+        ref.read(coreStatusProvider) != CoreStatus.connected ||
+        ref.read(coreProcessOwnerProvider) != CoreProcessOwner.direct ||
+        !ref.read(patchClashConfigProvider).tun.enable ||
+        ref.read(safeModeProvider) ||
+        !wantsRunning) {
+      return false;
+    }
+    _forgetTunAuthorization();
+    _resumeOnRestart = false;
+    if (_startTime != null) {
+      _setLocalRunning(false);
+    }
+    dialogs.showBanner(
+      currentAppLocalizations.tunAuthorizationFailed,
+      level: BannerLevel.error,
+    );
+    await globalState.safeRun(() => applyProfile(force: true));
+    return true;
+  }
+
+  void _forgetTunAuthorization() {
+    if (!ref.mounted) {
+      return;
+    }
+    ref.read(authorizedTunEnableProvider.notifier).value =
+        TunAuthorizationState.none;
   }
 
   /// With a base, [BuiltProfile.yaml] is only the overlay the Core applies.
@@ -485,7 +748,18 @@ class SetupAction extends _$SetupAction {
   }) async {
     final profileId = setupState.profileId;
     if (profileId == null) {
-      return (yaml: '', md5: '', counts: configCountsOf(const {}), base: null);
+      final yaml = await encodeYamlTask(
+        inboundConfigOf(
+          patchConfig,
+          authentication: ref.read(effectiveProxyCredentialsProvider),
+        ),
+      );
+      return (
+        yaml: yaml,
+        md5: yaml.toMd5(),
+        counts: configCountsOf(const {}),
+        base: null,
+      );
     }
     final defaultUA = globalState.packageInfo.ua;
     final networkSetting = ref.read(
@@ -499,10 +773,7 @@ class SetupAction extends _$SetupAction {
     final credentials = ref.read(effectiveProxyCredentialsProvider);
     final appendSystemDns = networkSetting.appendSystemDns;
     final isCustom = setupState.profileType == ProfileType.custom;
-    final scriptContent =
-        !isCustom && setupState.extendType == ExtendType.script
-        ? await setupState.script?.content
-        : null;
+    final scriptContent = isCustom ? null : await setupState.script?.content;
     final hasScript = scriptContent?.isNotEmpty == true;
     final profileBase = !isCustom && !hasScript
         ? await _core.getProfileBase(profileId)
@@ -522,6 +793,9 @@ class SetupAction extends _$SetupAction {
       rawConfig = await handleEvaluate(scriptContent!, rawConfig);
     }
     final directory = await appPath.profilesPath;
+    final hasCustomExit =
+        setupState.addedRules.any((rule) => rule.customExit) ||
+        setupState.mitmModules.isNotEmpty;
     final injected = await _resolveInjectedProviders(
       setupState,
       proxyGroups: proxyGroups,
@@ -539,18 +813,24 @@ class SetupAction extends _$SetupAction {
         realPatchConfig: patchConfig,
         overrides: setupState.overrides,
         bypassPrivateRoute: networkSetting.bypassPrivateRoute,
-        keepEmptyDnsOverrides: setupState.profileType != ProfileType.custom,
         appendSystemDns: appendSystemDns,
+        // sing-tun points the system resolver at the TUN by default with
+        // auto-route everywhere but macOS, where native does it through a
+        // dynamic store entry that configd drops when the Core exits.
+        defaultTunDnsMode: system.isMacOS ? 'native' : null,
         addedRules: setupState.addedRules,
         defaultUA: defaultUA,
         authentication: credentials,
         accessRules: setupState.accessRules,
-        matchTarget:
-            profileBase == null ||
-                setupState.matchTarget?.trim().isNotEmpty == true
-            ? setupState.matchTarget
+        exitTargets: setupState.exitTargets,
+        outboundNames: profileBase != null && hasCustomExit
+            ? await _outboundNamesOf(profileId, profileBase.base.digest)
+            : null,
+        defaultExitTarget: profileBase == null
+            ? null
             : lastMatchTarget(profileBase.base.matchRules),
         safeMode: ref.read(safeModeProvider),
+        isAndroid: isAndroidPlatform,
         mitmModules: setupState.mitmModules,
       ),
     );
@@ -568,6 +848,17 @@ class SetupAction extends _$SetupAction {
       ),
       base: SetupBase(path: path, overlay: res.yaml),
     );
+  }
+
+  Future<Set<String>> _outboundNamesOf(int profileId, String digest) async {
+    final cached = _outboundNames;
+    if (cached != null && cached.digest == digest) {
+      return cached.names;
+    }
+    final outbounds = await _core.getProfileOutbounds(profileId);
+    final names = outboundNamesOf(outbounds);
+    _outboundNames = (digest: digest, names: names);
+    return names;
   }
 
   /// Only what the custom profile actually references is injected, so an
@@ -623,7 +914,9 @@ class SetupAction extends _$SetupAction {
   Future<String> getProfileWithId(int profileId) async {
     try {
       final setupState = await ref.read(setupStateProvider(profileId).future);
-      final patchClashConfig = ref.read(patchClashConfigProvider);
+      final patchClashConfig = _effectivePatchConfig(
+        ref.read(patchClashConfigProvider),
+      );
       final res = await getProfile(
         setupState: setupState,
         patchConfig: patchClashConfig,
@@ -639,18 +932,32 @@ class SetupAction extends _$SetupAction {
   }
 
   PatchClashConfig _effectivePatchConfig(PatchClashConfig patchConfig) {
-    if (ref.read(safeModeProvider)) {
+    final safeMode = ref.read(safeModeProvider);
+    final effectiveMixedPort = resolveEffectiveMixedPort(
+      mixedPort: patchConfig.mixedPort,
+      isAndroid: isAndroidPlatform,
+      safeMode: safeMode,
+      allowLan: patchConfig.allowLan,
+      vpnSystemProxy: ref.read(vpnSettingProvider).systemProxy,
+    );
+    if (safeMode) {
       return patchConfig.copyWith(
+        mode: Mode.rule,
+        mixedPort: effectiveMixedPort,
         tun: patchConfig.tun.copyWith(enable: false),
         externalController: ExternalControllerStatus.close,
       );
     }
     final authorized =
+        isDesktopPlatform &&
         ref.read(authorizedTunEnableProvider) ==
-        TunAuthorizationState.authorized;
+            TunAuthorizationState.authorized &&
+        isRunningUnderHelper;
     return patchConfig.copyWith(
+      mode: Mode.rule,
+      mixedPort: effectiveMixedPort,
       tun: patchConfig.tun.copyWith(
-        enable: patchConfig.tun.enable && authorized,
+        enable: isDesktopPlatform && patchConfig.tun.enable && authorized,
       ),
       externalController: patchConfig.secret.isEmpty
           ? ExternalControllerStatus.close
@@ -659,18 +966,78 @@ class SetupAction extends _$SetupAction {
   }
 
   @protected
+  bool get isDesktopPlatform => system.isDesktop;
+
+  @protected
+  bool get isAndroidPlatform => ref.read(androidPlatformProvider);
+
+  @protected
+  bool get requiresHelperForTun => system.hasHelperService;
+
+  @protected
+  Future<bool> probeCoreAuthorization() {
+    return system.probeCoreAuthorization();
+  }
+
+  @protected
   Future<AuthorizeCode> authorizeCore() {
     return system.authorizeCore();
   }
 
+  /// Silently probes whether TUN elevation is already in place (without
+  /// showing any UAC / osascript / pkexec / sudo prompt). On platforms that
+  /// require the Helper service for TUN, refuses to mark TUN authorized while
+  /// the live Core process is not running under [CoreProcessOwner.helper].
   @visibleForTesting
-  Future<bool> requestAdmin(bool enableTun) async {
-    if (!enableTun || ref.read(safeModeProvider)) {
+  Future<bool> probeTunAuthorization() async {
+    final patchConfig = ref.read(patchClashConfigProvider);
+    if (!isDesktopPlatform ||
+        !patchConfig.tun.enable ||
+        ref.read(safeModeProvider)) {
+      return false;
+    }
+    if (!isRunningUnderHelper) {
+      if (ref.read(authorizedTunEnableProvider) ==
+          TunAuthorizationState.authorized) {
+        _forgetTunAuthorization();
+      }
+      return false;
+    }
+    final current = ref.read(authorizedTunEnableProvider);
+    if (current == TunAuthorizationState.authorized) {
       return true;
     }
-    final authorizationState = ref.read(authorizedTunEnableProvider);
-    if (authorizationState != TunAuthorizationState.none) {
+    if (current == TunAuthorizationState.unauthorized) {
+      return false;
+    }
+    final authorized = await probeCoreAuthorization();
+    if (!ref.mounted) {
+      return false;
+    }
+    if (authorized &&
+        isRunningUnderHelper &&
+        ref.read(authorizedTunEnableProvider) == TunAuthorizationState.none) {
+      ref.read(authorizedTunEnableProvider.notifier).value =
+          TunAuthorizationState.authorized;
       return true;
+    }
+    return isRunningUnderHelper &&
+        ref.read(authorizedTunEnableProvider) ==
+            TunAuthorizationState.authorized;
+  }
+
+  @visibleForTesting
+  Future<TunAuthorizationResult> requestAdmin(bool enableTun) async {
+    if (!isDesktopPlatform || !enableTun || ref.read(safeModeProvider)) {
+      return TunAuthorizationResult.ready;
+    }
+    final authorizationState = ref.read(authorizedTunEnableProvider);
+    if (authorizationState == TunAuthorizationState.authorized &&
+        isRunningUnderHelper) {
+      return TunAuthorizationResult.ready;
+    }
+    if (authorizationState == TunAuthorizationState.unauthorized) {
+      return TunAuthorizationResult.failed;
     }
 
     final authorizationNotifier = ref.read(
@@ -678,26 +1045,51 @@ class SetupAction extends _$SetupAction {
     );
     authorizationNotifier.value = TunAuthorizationState.unauthorized;
 
-    final code = await authorizeCore();
+    final AuthorizeCode code;
+    try {
+      code = await authorizeCore();
+    } catch (_) {
+      if (ref.mounted) {
+        authorizationNotifier.value = TunAuthorizationState.none;
+      }
+      rethrow;
+    }
+
+    if (!ref.mounted) {
+      return TunAuthorizationResult.failed;
+    }
 
     switch (code) {
       case AuthorizeCode.success:
         authorizationNotifier.value = TunAuthorizationState.authorized;
-        return false;
+        return TunAuthorizationResult.needsCoreRestart;
       case AuthorizeCode.none:
         authorizationNotifier.value = TunAuthorizationState.authorized;
-        return true;
+        return isRunningUnderHelper
+            ? TunAuthorizationResult.ready
+            : TunAuthorizationResult.needsCoreRestart;
       case AuthorizeCode.error:
         authorizationNotifier.value = TunAuthorizationState.none;
-        ref
-            .read(patchClashConfigProvider.notifier)
-            .update((state) => state.copyWith.tun(enable: false));
         dialogs.showBanner(
           currentAppLocalizations.tunAuthorizationFailed,
           level: BannerLevel.error,
         );
-        return true;
+        return TunAuthorizationResult.failed;
     }
+  }
+
+  /// Gates desktop `setRunning(true)`: prompts elevation when TUN is not yet
+  /// authorized, never persists `tun.enable = false`, and returns whether the
+  /// caller may start inline, must restart Core elevated, or must abort Start.
+  @visibleForTesting
+  Future<TunAuthorizationResult> ensureTunAuthorizedForStart() async {
+    final patchConfig = ref.read(patchClashConfigProvider);
+    if (!isDesktopPlatform ||
+        !patchConfig.tun.enable ||
+        ref.read(safeModeProvider)) {
+      return TunAuthorizationResult.ready;
+    }
+    return requestAdmin(true);
   }
 
   /// Desktop per-app split only works in TUN mode. Runs the elevation flow
@@ -705,20 +1097,17 @@ class SetupAction extends _$SetupAction {
   /// Core when the Helper was just installed. Returns whether TUN is
   /// authorized afterwards; a declined prompt leaves it unauthorized.
   Future<bool> authorizeTun() async {
-    final authorizationNotifier = ref.read(
-      authorizedTunEnableProvider.notifier,
-    );
-    if (ref.read(authorizedTunEnableProvider) ==
-        TunAuthorizationState.unauthorized) {
-      // A previous attempt was declined; allow a new prompt.
-      authorizationNotifier.value = TunAuthorizationState.none;
+    if (!isDesktopPlatform || ref.read(safeModeProvider)) {
+      return false;
     }
-    final shouldContinue = await requestAdmin(true);
-    if (!shouldContinue) {
+    final result = await requestAdmin(true);
+    if (result == TunAuthorizationResult.needsCoreRestart) {
       await _restartCoreAfterAuthorization();
     }
-    return ref.read(authorizedTunEnableProvider) ==
-        TunAuthorizationState.authorized;
+    return ref.mounted &&
+        ref.read(authorizedTunEnableProvider) ==
+            TunAuthorizationState.authorized &&
+        isRunningUnderHelper;
   }
 
   /// An empty profile list is left alone: it is the first-run state, and it is
@@ -757,10 +1146,7 @@ class SetupAction extends _$SetupAction {
     }
     commonPrint.log('setup ===> ${profile?.realLabel}');
     final patchConfig = ref.read(patchClashConfigProvider);
-    final shouldContinueSetup = await requestAdmin(patchConfig.tun.enable);
-    if (!shouldContinueSetup) {
-      return _SetupTaskResult.handoffToCoreRestart;
-    }
+    await probeTunAuthorization();
     final pushWatch = Stopwatch()..start();
     final realPatchConfig = _effectivePatchConfig(patchConfig);
     final networkSetting = ref.read(networkSettingProvider);
@@ -843,6 +1229,7 @@ class SetupAction extends _$SetupAction {
           rethrow;
         }
         globalState.lastConfigMd5 = yamlMd5;
+        ref.invalidate(activeRulesProvider);
         globalState.lastConfigCounts =
             realProfile?.counts ?? configCountsOf(const {});
         _appliedInputs = inputs;

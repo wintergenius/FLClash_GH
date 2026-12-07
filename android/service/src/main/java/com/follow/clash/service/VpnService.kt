@@ -3,7 +3,6 @@ package com.follow.clash.service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
-import android.net.ProxyInfo
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -25,15 +24,89 @@ import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 import android.net.VpnService as SystemVpnService
 
+internal fun resolveFamilyRoutes(
+    configuredRoutes: List<CIDR>?,
+    routeAll: Boolean,
+    fallbackRoute: CIDR,
+    requiredSubnetRoute: CIDR,
+): List<CIDR> {
+    val routes = LinkedHashSet<CIDR>()
+    if (routeAll || configuredRoutes == null) {
+        routes.add(fallbackRoute)
+    } else {
+        routes.addAll(configuredRoutes)
+    }
+    routes.add(requiredSubnetRoute)
+    return routes.toList()
+}
+
+internal class TunLifecycleGate {
+    private val lock = Any()
+    private var tunRunning = false
+    private var generation = 0L
+    private var destroyed = false
+
+    fun beginStart(): Long = synchronized(lock) {
+        check(!destroyed) { "VpnService has been destroyed" }
+        ++generation
+    }
+
+    fun beginRefresh(): Long = synchronized(lock) {
+        check(!destroyed && tunRunning) { "VPN tunnel is not running" }
+        generation
+    }
+
+    fun invalidate(markDestroyed: Boolean = false) = synchronized(lock) {
+        if (markDestroyed) {
+            destroyed = true
+        }
+        generation++
+    }
+
+    fun commitHandOff(
+        expectedGeneration: Long,
+        requireActiveTun: Boolean,
+        detachFd: () -> Int,
+        startCoreTun: (Int) -> Boolean,
+        stopCoreTun: () -> Unit,
+    ) = synchronized(lock) {
+        check(!destroyed && generation == expectedGeneration) {
+            "VPN service lifecycle changed during tunnel establishment"
+        }
+        if (requireActiveTun) {
+            check(tunRunning) { "VPN tunnel is no longer running" }
+        }
+        val fd = detachFd()
+        tunRunning = true
+        try {
+            check(startCoreTun(fd)) { "Core rejected the tun file descriptor" }
+        } catch (error: Throwable) {
+            runCatching { stopLocked(stopCoreTun) }
+            throw error
+        }
+    }
+
+    fun stop(stopCoreTun: () -> Unit) = synchronized(lock) {
+        stopLocked(stopCoreTun)
+    }
+
+    private fun stopLocked(stopCoreTun: () -> Unit) {
+        generation++
+        if (tunRunning) {
+            tunRunning = false
+            stopCoreTun()
+        }
+    }
+}
+
 class VpnService : SystemVpnService(), ManagedService {
     private val modules = ServiceModules(this)
     private val binder = LocalBinder()
-    private val tunLock = Any()
-    private var tunRunning = false
+    private val tunLifecycle = TunLifecycleGate()
 
     override fun onDestroy() {
         try {
-            cleanup()
+            cleanup(markDestroyed = true)
         } finally {
             super.onDestroy()
         }
@@ -43,6 +116,23 @@ class VpnService : SystemVpnService(), ManagedService {
         getSystemService<ConnectivityManager>()
     }
     private val uidPackageNameMap = ConcurrentHashMap<Int, String>()
+    private val observedDynamicRussianPackages = ConcurrentHashMap.newKeySet<String>()
+
+    internal fun evictCachedUid(uid: Int) {
+        if (uid >= 0) {
+            uidPackageNameMap.remove(uid)
+        }
+    }
+
+    internal fun recordDynamicRussianPackage(packageName: String) {
+        if (packageName.isNotBlank()) {
+            observedDynamicRussianPackages.add(packageName)
+        }
+    }
+
+    internal fun forgetDynamicRussianPackage(packageName: String) {
+        observedDynamicRussianPackages.remove(packageName)
+    }
 
     private fun resolveUid(
         protocol: Int,
@@ -123,8 +213,12 @@ class VpnService : SystemVpnService(), ManagedService {
         notifyVpnRevoked()
     }
 
-    private fun handleStart(options: VpnOptions) {
-        val fd = with(Builder()) {
+    private fun handleStart(
+        options: VpnOptions,
+        expectedGeneration: Long,
+        requireActiveTun: Boolean,
+    ) {
+        val tunPfd = with(Builder()) {
             addAddressAndRoutes(options)
             addDnsServers(options)
             setMtu(options.tunMtu)
@@ -134,31 +228,29 @@ class VpnService : SystemVpnService(), ManagedService {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 setMetered(false)
             }
-            if (options.allowBypass) {
-                allowBypass()
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && options.systemProxy) {
-                GlobalState.log("Enable VPN HTTP proxy")
-                setHttpProxy(
-                    ProxyInfo.buildDirectProxy(
-                        LOCAL_HOST,
-                        options.port,
-                        options.bypassDomain,
-                    ),
-                )
-            }
-            establish()?.detachFd()
+            // Never call allowBypass(): keeping virtualNetwork->isSecure() == true in AOSP netd
+            // blocks apps inside the tunnel from binding raw sockets to the physical network and
+            // protects cold-start Tile/Always-On sessions before Flutter config migration runs.
+            // Never call setHttpProxy(): GhostHop Android runs zero-port TUN mode (`systemProxy = false`),
+            // so omitting it unconditionally protects cold-start Tile/Always-On sessions upgraded from
+            // pre-v1.0.5 `flutter.sharedState` (`systemProxy: true`) against closed 127.0.0.1:7890.
+            establish()
                 ?: error("VPN establishment was rejected by the system")
         }
-        synchronized(tunLock) {
-            tunRunning = true
-            try {
-                // A Core that fails to take the descriptor leaves the system
-                // routes pointing at an interface nothing reads, and it no
-                // longer keeps its own sockets out of them: every connection
-                // then hangs until it times out. Tear the VPN down instead of
-                // reporting a start that only looks successful.
-                check(
+        var handedOffToCore = false
+        try {
+            tunLifecycle.commitHandOff(
+                expectedGeneration = expectedGeneration,
+                requireActiveTun = requireActiveTun,
+                detachFd = {
+                    tunPfd.detachFd().also { handedOffToCore = true }
+                },
+                startCoreTun = { fd ->
+                    // A Core that fails to take the descriptor leaves the system
+                    // routes pointing at an interface nothing reads, and it no
+                    // longer keeps its own sockets out of them: every connection
+                    // then hangs until it times out. Tear the VPN down instead of
+                    // reporting a start that only looks successful.
                     Core.startTun(
                         fd = fd,
                         protect = this::protect,
@@ -168,11 +260,13 @@ class VpnService : SystemVpnService(), ManagedService {
                         address = options.tunAddress,
                         dns = options.tunDns,
                         options = options.tunOptions,
-                    ),
-                ) { "Core rejected the tun file descriptor" }
-            } catch (error: Exception) {
-                stopTunLocked()
-                throw error
+                    )
+                },
+                stopCoreTun = Core::stopTun,
+            )
+        } finally {
+            if (!handedOffToCore) {
+                runCatching { tunPfd.close() }
             }
         }
     }
@@ -182,7 +276,8 @@ class VpnService : SystemVpnService(), ManagedService {
         addAddress(ipv4Address.address, ipv4Address.prefixLength)
         addRoutes(
             routes = options::getIpv4RouteAddress,
-            fallbackAddress = NET_ANY,
+            fallbackRoute = IPV4_DEFAULT_ROUTE.toCIDR(),
+            requiredSubnetRoute = IPV4_ROUTE.toCIDR(),
             routeAll = options.routeAddress.isEmpty(),
         )
 
@@ -195,30 +290,37 @@ class VpnService : SystemVpnService(), ManagedService {
             }
             addRoutes(
                 routes = options::getIpv6RouteAddress,
-                fallbackAddress = NET_ANY6,
+                fallbackRoute = IPV6_DEFAULT_ROUTE.toCIDR(),
+                requiredSubnetRoute = IPV6_ROUTE.toCIDR(),
                 routeAll = options.routeAddress.isEmpty(),
             )
         }
     }
 
     // Flutter lists every family it routes, so a family missing from a
-    // non-empty list is one whose routes were all excluded.
+    // non-empty list is one whose routes were all excluded. Always include
+    // the TUN interface subnet route so AOSP netd/DnsResolver sees DNS/DNS6
+    // as reachable in `table tun0` even when `bypassPrivateRoute` subtracts
+    // `fc00::/7` (or custom exclusions overlap `198.18.0.0/30`).
     private fun Builder.addRoutes(
         routes: () -> List<CIDR>,
-        fallbackAddress: String,
+        fallbackRoute: CIDR,
+        requiredSubnetRoute: CIDR,
         routeAll: Boolean,
     ) {
-        val routeList = runCatching(routes).getOrNull()
-        if (routeAll || routeList == null) {
-            addRoute(fallbackAddress, 0)
-            return
-        }
+        val resolved = resolveFamilyRoutes(
+            configuredRoutes = runCatching(routes).getOrNull(),
+            routeAll = routeAll,
+            fallbackRoute = fallbackRoute,
+            requiredSubnetRoute = requiredSubnetRoute,
+        )
         try {
-            routeList.forEach { route ->
+            resolved.forEach { route ->
                 addRoute(route.address, route.prefixLength)
             }
         } catch (_: Exception) {
-            addRoute(fallbackAddress, 0)
+            addRoute(fallbackRoute.address, fallbackRoute.prefixLength)
+            addRoute(requiredSubnetRoute.address, requiredSubnetRoute.prefixLength)
         }
     }
 
@@ -254,7 +356,7 @@ class VpnService : SystemVpnService(), ManagedService {
                     RussianPackageMatcher.findInstalledRussianPackages(
                         packageManager = packageManager,
                         appPackageName = packageName,
-                    )
+                    ) + observedDynamicRussianPackages
                 } else {
                     emptySet()
                 }
@@ -292,50 +394,59 @@ class VpnService : SystemVpnService(), ManagedService {
 
     override fun start() {
         try {
+            val expectedGeneration = tunLifecycle.beginStart()
             modules.start()
-            handleStart(requireNotNull(ServiceConfig.vpnOptions) { "VPN options are missing" })
-        } catch (error: Exception) {
-            stop()
+            handleStart(
+                options = requireNotNull(ServiceConfig.vpnOptions) { "VPN options are missing" },
+                expectedGeneration = expectedGeneration,
+                requireActiveTun = false,
+            )
+        } catch (error: Throwable) {
+            runCatching { stop() }
             throw error
         }
     }
 
+    fun refresh(options: VpnOptions) {
+        val expectedGeneration = tunLifecycle.beginRefresh()
+        GlobalState.log("Refreshing VPN tunnel")
+        handleStart(
+            options = options,
+            expectedGeneration = expectedGeneration,
+            requireActiveTun = true,
+        )
+    }
+
     override fun stop() {
         try {
-            cleanup()
+            cleanup(markDestroyed = false)
         } finally {
             stopSelf()
         }
     }
 
-    private fun cleanup() {
+    private fun cleanup(markDestroyed: Boolean = false) {
+        tunLifecycle.invalidate(markDestroyed)
         try {
             modules.stop()
         } finally {
-            stopTun()
-        }
-    }
-
-    private fun stopTun() = synchronized(tunLock) {
-        stopTunLocked()
-    }
-
-    private fun stopTunLocked() {
-        if (tunRunning) {
-            Core.stopTun()
-            tunRunning = false
+            runCatching { tunLifecycle.stop(Core::stopTun) }
+            uidPackageNameMap.clear()
+            observedDynamicRussianPackages.clear()
         }
     }
 
     companion object {
         // mihomo's own TUN default: 198.18.0.0/15 is benchmarking space no LAN
         // uses, and its fake-ip pool starts at .4, past this /30.
-        private const val IPV4_ADDRESS = "198.18.0.1/30"
-        private const val IPV6_ADDRESS = "fdfe:dcba:9876::1/126"
-        private const val DNS = "198.18.0.2"
-        private const val DNS6 = "fdfe:dcba:9876::2"
+        internal const val IPV4_ADDRESS = "198.18.0.1/30"
+        internal const val IPV4_ROUTE = "198.18.0.0/30"
+        internal const val IPV6_ADDRESS = "fd7a:3c91:e4b2::1/126"
+        internal const val IPV6_ROUTE = "fd7a:3c91:e4b2::/126"
+        internal const val DNS = "198.18.0.2"
+        internal const val DNS6 = "fd7a:3c91:e4b2::2"
         private const val NET_ANY = "0.0.0.0"
-        private const val NET_ANY6 = "::"
-        private const val LOCAL_HOST = "127.0.0.1"
+        private const val IPV4_DEFAULT_ROUTE = "0.0.0.0/0"
+        private const val IPV6_DEFAULT_ROUTE = "::/0"
     }
 }
